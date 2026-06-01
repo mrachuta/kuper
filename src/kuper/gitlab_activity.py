@@ -178,6 +178,7 @@ class KuperService:
             pass
 
         active_branches = []
+        excluded_project_ids = set()
         for pid, data in projects_to_scan.items():
             if "path_with_namespace" not in data:
                 try:
@@ -198,6 +199,7 @@ class KuperService:
                 if repo_name not in skipped_repos:
                     print(f"INFO: Skipping repository '{repo_name}' (excluded).")
                     skipped_repos.add(repo_name)
+                excluded_project_ids.add(pid)
                 continue
 
             for branch in data["branches"]:
@@ -299,6 +301,8 @@ class KuperService:
 
         for commit in mr_commits:
             pid = commit["project_id"]
+            if pid in excluded_project_ids:
+                continue
             repo_name = projects_to_scan.get(pid, {}).get(
                 "path_with_namespace", "Unknown"
             )

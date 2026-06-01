@@ -279,6 +279,79 @@ def test_get_gitlab_commits_reports_mr_source_branch_and_filters_by_end_date(
     assert commits[0]["branch"] == "feature/xyz"
 
 
+def test_get_gitlab_commits_excludes_mr_commits_from_excluded_repo(monkeypatch):
+    service = kuper.KuperService()
+    repository_commits_called = False
+
+    class DummyResponse:
+        def __init__(self, json_data, status_code=200):
+            self._json_data = json_data
+            self.status_code = status_code
+            self.links = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json_data
+
+    def fake_get(url, headers, params=None, timeout=None):
+        nonlocal repository_commits_called
+        if url.endswith("/api/v4/events"):
+            return DummyResponse(
+                [
+                    {
+                        "project_id": 123,
+                        "push_data": {"ref": "refs/heads/feature/xyz"},
+                    }
+                ]
+            )
+        if url.endswith("/api/v4/projects/123/merge_requests"):
+            return DummyResponse(
+                [
+                    {
+                        "iid": 10,
+                        "source_branch": "feature/xyz",
+                        "target_branch": "develop",
+                    }
+                ]
+            )
+        if url.endswith("/api/v4/projects/123/merge_requests/10/commits"):
+            return DummyResponse(
+                [
+                    {
+                        "id": "abc123456789",
+                        "short_id": "abc12345",
+                        "author_email": "dev@example.com",
+                        "created_at": "2026-05-31T12:00:00Z",
+                        "web_url": "https://example/commit/abc12345",
+                        "message": "excluded repo commit",
+                    }
+                ]
+            )
+        if url.endswith("/api/v4/projects?membership=true&per_page=100"):
+            return DummyResponse(
+                [{"id": 123, "path_with_namespace": "xyz/myrepo"}]
+            )
+        if url.endswith("/api/v4/projects/123/repository/commits"):
+            repository_commits_called = True
+            return DummyResponse([])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(kuper.requests, "get", fake_get)
+
+    commits = service.get_gitlab_commits(
+        "https://gitlab.example",
+        "token-1",
+        datetime.datetime(2026, 5, 30),
+        "dev@example.com",
+        excludes=["xyz/"],
+    )
+
+    assert commits == []
+    assert repository_commits_called is False
+
+
 def test_generate_report_creates_html(tmp_path, monkeypatch):
     output = kuper.KuperOutput()
     templates = tmp_path / "templates"
