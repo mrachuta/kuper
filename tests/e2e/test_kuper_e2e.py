@@ -153,6 +153,36 @@ def run_kuper_and_collect_output(tmp_path, api_token):
     )
 
 
+@pytest.mark.e2e
+def test_cli_accepts_end_date_in_real_subprocess(tmp_path):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text('token: "dummy-token"\nexcludes: []\n', encoding="utf-8")
+
+    date_arg = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    script = Path(__file__).resolve().parents[2] / "kuper-cli.py"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--instance",
+            "http://127.0.0.1:9",
+            "--start-date",
+            date_arg,
+            "--end-date",
+            date_arg,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0
+    assert "Error: date must be YYYY-MM-DD" not in result.stderr
+    assert "Error: end-date must be on or after start-date" not in result.stderr
+    assert "Error: Could not fetch user profile" in result.stderr
+
+
 def listed_commit_lines(output):
     return [line for line in output.splitlines() if " | " in line]
 

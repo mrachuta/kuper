@@ -32,17 +32,25 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--instance", required=True)
     parser.add_argument("--start-date", "-s", required=True)
+    parser.add_argument("--end-date", "-e")
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args()
 
     try:
         start_date = datetime.datetime.strptime(args.start_date, "%Y-%m-%d")
+        end_date = (
+            datetime.datetime.strptime(args.end_date, "%Y-%m-%d")
+            if args.end_date
+            else None
+        )
     except ValueError:
         sys.exit("Error: date must be YYYY-MM-DD")
 
     limit = datetime.datetime.now() - datetime.timedelta(days=32)
     if start_date < limit:
         sys.exit(f"Error: start-date must be on or after {limit.strftime('%Y-%m-%d')}")
+    if end_date and end_date < start_date:
+        sys.exit("Error: end-date must be on or after start-date")
 
     config = service.get_config()
     token, excludes = config.get("token"), config.get("excludes", [])
@@ -50,7 +58,11 @@ def main():
     if not user:
         sys.exit("Error: Could not fetch user profile")
 
-    print(f"Fetching commits for {user['email']} since {args.start_date}...")
+    end_date_label = args.end_date or datetime.datetime.now().strftime("%Y-%m-%d")
+    print(
+        f"Fetching commits for {user['email']} from {args.start_date} "
+        f"to {end_date_label}..."
+    )
     commits = service.get_gitlab_commits(
         args.instance.rstrip("/"),
         token,
@@ -58,6 +70,7 @@ def main():
         user["email"],
         excludes,
         args.report,
+        end_date=end_date,
     )
 
     if not commits:
@@ -72,7 +85,7 @@ def main():
         )
         report_title = (
             f"Commit Report for {user['email']} - Period: "
-            f"{args.start_date} to {now.strftime('%Y-%m-%d')}"
+            f"{args.start_date} to {end_date_label}"
         )
         output.generate_report(commits, report_title, fname)
         print(f"\nReport generated: {fname}")

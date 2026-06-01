@@ -145,6 +145,65 @@ def test_get_gitlab_commits_returns_empty_when_events_request_fails(monkeypatch)
     assert commits == []
 
 
+def test_get_gitlab_commits_uses_end_date_for_gitlab_filters(monkeypatch):
+    service = kuper.KuperService()
+    captured_params = {}
+
+    class DummyResponse:
+        def __init__(self, json_data, status_code=200):
+            self._json_data = json_data
+            self.status_code = status_code
+            self.links = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json_data
+
+    def fake_get(url, headers, params=None, timeout=None):
+        captured_params[url] = params
+        if url.endswith("/api/v4/events"):
+            return DummyResponse(
+                [
+                    {
+                        "project_id": 123,
+                        "push_data": {"ref": "refs/heads/main"},
+                    }
+                ]
+            )
+        if url.endswith("/api/v4/projects/123/merge_requests"):
+            return DummyResponse([])
+        if url.endswith("/api/v4/projects?membership=true&per_page=100"):
+            return DummyResponse(
+                [{"id": 123, "path_with_namespace": "team/repo"}]
+            )
+        if url.endswith("/api/v4/projects/123/repository/commits"):
+            return DummyResponse([])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(kuper.requests, "get", fake_get)
+
+    commits = service.get_gitlab_commits(
+        "https://gitlab.example",
+        "token-1",
+        datetime.datetime(2026, 4, 19),
+        "dev@example.com",
+        end_date=datetime.datetime(2026, 4, 21),
+    )
+
+    assert commits == []
+    assert captured_params["https://gitlab.example/api/v4/events"]["before"] == (
+        "2026-04-22"
+    )
+    assert captured_params[
+        "https://gitlab.example/api/v4/projects/123/merge_requests"
+    ]["updated_before"] == "2026-04-21T23:59:59Z"
+    assert captured_params[
+        "https://gitlab.example/api/v4/projects/123/repository/commits"
+    ]["until"] == "2026-04-21T23:59:59.999999"
+
+
 def test_generate_report_creates_html(tmp_path, monkeypatch):
     output = kuper.KuperOutput()
     templates = tmp_path / "templates"
@@ -242,6 +301,53 @@ def test_main_exits_for_invalid_date(monkeypatch):
     assert str(exc.value) == "Error: date must be YYYY-MM-DD"
 
 
+def test_main_exits_for_invalid_end_date(monkeypatch):
+    start_date = datetime.datetime.now().strftime("%Y-%m-%d")
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            start_date,
+            "--end-date",
+            "2026/04/21",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        kuper_cli.main()
+
+    assert str(exc.value) == "Error: date must be YYYY-MM-DD"
+
+
+def test_main_exits_when_end_date_is_before_start_date(monkeypatch):
+    start_date = datetime.datetime.now().strftime("%Y-%m-%d")
+    end_date = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime(
+        "%Y-%m-%d"
+    )
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            start_date,
+            "--end-date",
+            end_date,
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        kuper_cli.main()
+
+    assert str(exc.value) == "Error: end-date must be on or after start-date"
+
+
 def test_main_exits_for_too_old_date(monkeypatch):
     old_date = (datetime.datetime.now() - datetime.timedelta(days=40)).strftime(
         "%Y-%m-%d"
@@ -285,7 +391,7 @@ def test_main_prints_when_no_commits(monkeypatch, capsys):
     kuper_cli.main()
 
     out = capsys.readouterr().out
-    assert "Fetching commits for dev@example.com since" in out
+    assert "Fetching commits for dev@example.com from" in out
     assert "No new commits found." in out
 
 
@@ -380,6 +486,80 @@ def test_main_report_flow_calls_report_generation(monkeypatch):
     assert output_filename.endswith(".html")
 
 
+def test_main_passes_end_date_to_service_and_report_title(monkeypatch):
+    start_date = datetime.datetime.now().strftime("%Y-%m-%d")
+    end_date = datetime.datetime.now().strftime("%Y-%m-%d")
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            start_date,
+            "--end-date",
+            end_date,
+            "--report",
+        ],
+    )
+
+    monkeypatch.setattr(
+        kuper_cli.KuperService,
+        "get_config",
+        lambda self: {"token": "t1", "excludes": []},
+    )
+    monkeypatch.setattr(
+        kuper_cli.KuperService,
+        "get_current_user",
+        lambda self, instance, token: {
+            "email": "dev@example.com",
+            "username": "devuser",
+        },
+    )
+
+    captured = {"end_date": None, "report_title": None}
+
+    def fake_get_gitlab_commits(
+        self,
+        instance_url,
+        token,
+        start_date_obj,
+        user_email,
+        excludes,
+        fetch_diffs,
+        end_date=None,
+    ):
+        captured["end_date"] = end_date
+        return [
+            {
+                "repo_name": "team/repo",
+                "date": f"{start_date} 10:00",
+                "branch": "main",
+                "short_sha": "abc12345",
+                "url": "https://example/commit/1",
+                "message": "msg",
+                "diff": "",
+            }
+        ]
+
+    def fake_generate_report(self, commits, report_title, output_filename):
+        captured["report_title"] = report_title
+
+    monkeypatch.setattr(
+        kuper_cli.KuperService, "get_gitlab_commits", fake_get_gitlab_commits
+    )
+    monkeypatch.setattr(
+        kuper_cli.KuperOutput, "print_console_output", lambda self, *args: None
+    )
+    monkeypatch.setattr(kuper_cli.KuperOutput, "generate_report", fake_generate_report)
+
+    kuper_cli.main()
+
+    assert captured["end_date"] == datetime.datetime.strptime(end_date, "%Y-%m-%d")
+    assert f"Period: {start_date} to {end_date}" in captured["report_title"]
+
+
 def test_main_uses_empty_excludes_when_missing_in_config(monkeypatch):
     start_date = datetime.datetime.now().strftime("%Y-%m-%d")
     monkeypatch.setattr(
@@ -403,7 +583,14 @@ def test_main_uses_empty_excludes_when_missing_in_config(monkeypatch):
     captured = {"excludes": None}
 
     def fake_get_gitlab_commits(
-        self, instance_url, token, start_date_obj, user_email, excludes, fetch_diffs
+        self,
+        instance_url,
+        token,
+        start_date_obj,
+        user_email,
+        excludes,
+        fetch_diffs,
+        end_date=None,
     ):
         captured["excludes"] = excludes
         return []

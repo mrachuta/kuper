@@ -66,11 +66,17 @@ class KuperService:
         user_email,
         excludes=None,
         fetch_diffs=False,
+        end_date=None,
     ):
         """Fetch user's commits from GitLab API."""
         if excludes is None:
             excludes = []
         headers = {"PRIVATE-TOKEN": token}
+        end_of_day = None
+        if end_date:
+            end_of_day = end_date.replace(
+                hour=23, minute=59, second=59, microsecond=999999
+            )
 
         projects_to_scan = {}
         skipped_repos = set()
@@ -79,6 +85,10 @@ class KuperService:
         merge_shas = set()
 
         events_params = {"after": start_date.strftime("%Y-%m-%d"), "per_page": 100}
+        if end_date:
+            events_params["before"] = (end_date + datetime.timedelta(days=1)).strftime(
+                "%Y-%m-%d"
+            )
         events_url = f"{instance_url}/api/v4/events"
         while events_url:
             try:
@@ -107,6 +117,8 @@ class KuperService:
                 "updated_after": start_date.strftime("%Y-%m-%dT00:00:00Z"),
                 "per_page": 100,
             }
+            if end_of_day:
+                mr_params["updated_before"] = end_of_day.strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
                 response = self.http_client.get(
                     mr_url, headers=headers, params=mr_params, timeout=20
@@ -284,6 +296,8 @@ class KuperService:
                 "author": user_email,
                 "per_page": 100,
             }
+            if end_of_day:
+                params["until"] = end_of_day.isoformat()
             url = f"{instance_url}/api/v4/projects/{pid}/repository/commits"
             while url:
                 try:

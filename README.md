@@ -40,7 +40,8 @@ required arguments:
 ```
 optional arguments:
 ```
---report             Generate an interactive HTML report with commit details and diffs.
+--end-date YYYY-MM-DD    End date for commit search (YYYY-MM-DD). Defaults to now.
+--report                 Generate an interactive HTML report with commit details and diffs.
 ```
 
 ## Thanks
