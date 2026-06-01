@@ -71,6 +71,9 @@ class KuperService:
         """Fetch user's commits from GitLab API."""
         if excludes is None:
             excludes = []
+        exclude_prefixes = [
+            exclude.strip().strip("/") for exclude in excludes if exclude.strip()
+        ]
         headers = {"PRIVATE-TOKEN": token}
         start_at = start_date.replace(tzinfo=datetime.timezone.utc)
         end_of_day = None
@@ -87,6 +90,19 @@ class KuperService:
         squashed_shas = set()
         merge_shas = set()
 
+        def normalize_project_id(project_id):
+            if project_id is None:
+                return None
+            return str(project_id)
+
+        def repo_is_excluded(repo_name):
+            normalized_repo = repo_name.strip().strip("/")
+            return any(
+                normalized_repo == exclude
+                or normalized_repo.startswith(f"{exclude}/")
+                for exclude in exclude_prefixes
+            )
+
         events_params = {"after": start_date.strftime("%Y-%m-%d"), "per_page": 100}
         if end_date:
             events_params["before"] = (end_date + datetime.timedelta(days=1)).strftime(
@@ -100,7 +116,7 @@ class KuperService:
                 )
                 response.raise_for_status()
                 for event in response.json():
-                    project_id = event.get("project_id")
+                    project_id = normalize_project_id(event.get("project_id"))
                     if not project_id:
                         continue
                     if project_id not in projects_to_scan:
@@ -168,7 +184,9 @@ class KuperService:
             )
             if response.status_code == 200:
                 for project in response.json():
-                    pid = project.get("id")
+                    pid = normalize_project_id(project.get("id"))
+                    if not pid:
+                        continue
                     if pid not in projects_to_scan:
                         projects_to_scan[pid] = {"branches": set()}
                     projects_to_scan[pid]["path_with_namespace"] = project.get(
@@ -195,7 +213,7 @@ class KuperService:
                     data["path_with_namespace"] = "Unknown Project"
 
             repo_name = data.get("path_with_namespace", "Unknown Project")
-            if any(repo_name.startswith(exclude) for exclude in excludes):
+            if repo_is_excluded(repo_name):
                 if repo_name not in skipped_repos:
                     print(f"INFO: Skipping repository '{repo_name}' (excluded).")
                     skipped_repos.add(repo_name)
@@ -223,6 +241,12 @@ class KuperService:
             return True
 
         def process_commit(commit, pid, repo_name, branch, is_mr=False):
+            if repo_is_excluded(repo_name):
+                if repo_name not in skipped_repos:
+                    print(f"INFO: Skipping repository '{repo_name}' (excluded).")
+                    skipped_repos.add(repo_name)
+                return
+
             if not commit_is_in_period(commit):
                 return
 
