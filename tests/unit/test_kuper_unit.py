@@ -196,12 +196,87 @@ def test_get_gitlab_commits_uses_end_date_for_gitlab_filters(monkeypatch):
     assert captured_params["https://gitlab.example/api/v4/events"]["before"] == (
         "2026-04-22"
     )
-    assert captured_params[
+    assert "updated_before" not in captured_params[
         "https://gitlab.example/api/v4/projects/123/merge_requests"
-    ]["updated_before"] == "2026-04-21T23:59:59Z"
+    ]
     assert captured_params[
         "https://gitlab.example/api/v4/projects/123/repository/commits"
     ]["until"] == "2026-04-21T23:59:59.999999"
+
+
+def test_get_gitlab_commits_reports_mr_source_branch_and_filters_by_end_date(
+    monkeypatch,
+):
+    service = kuper.KuperService()
+
+    class DummyResponse:
+        def __init__(self, json_data, status_code=200):
+            self._json_data = json_data
+            self.status_code = status_code
+            self.links = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json_data
+
+    def fake_get(url, headers, params=None, timeout=None):
+        if url.endswith("/api/v4/events"):
+            return DummyResponse([{"project_id": 123}])
+        if url.endswith("/api/v4/projects/123/merge_requests"):
+            assert "updated_before" not in params
+            return DummyResponse(
+                [
+                    {
+                        "iid": 10,
+                        "source_branch": "feature/xyz",
+                        "target_branch": "develop",
+                    }
+                ]
+            )
+        if url.endswith("/api/v4/projects/123/merge_requests/10/commits"):
+            return DummyResponse(
+                [
+                    {
+                        "id": "abc123456789",
+                        "short_id": "abc12345",
+                        "author_email": "dev@example.com",
+                        "created_at": "2026-05-31T12:00:00Z",
+                        "web_url": "https://example/commit/abc12345",
+                        "message": "inside window",
+                    },
+                    {
+                        "id": "def123456789",
+                        "short_id": "def12345",
+                        "author_email": "dev@example.com",
+                        "created_at": "2026-06-01T12:00:00Z",
+                        "web_url": "https://example/commit/def12345",
+                        "message": "outside window",
+                    },
+                ]
+            )
+        if url.endswith("/api/v4/projects?membership=true&per_page=100"):
+            return DummyResponse(
+                [{"id": 123, "path_with_namespace": "team/repo"}]
+            )
+        if url.endswith("/api/v4/projects/123/repository/commits"):
+            return DummyResponse([])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(kuper.requests, "get", fake_get)
+
+    commits = service.get_gitlab_commits(
+        "https://gitlab.example",
+        "token-1",
+        datetime.datetime(2026, 5, 30),
+        "dev@example.com",
+        end_date=datetime.datetime(2026, 5, 31),
+    )
+
+    assert len(commits) == 1
+    assert commits[0]["short_sha"] == "abc12345"
+    assert commits[0]["branch"] == "feature/xyz"
 
 
 def test_generate_report_creates_html(tmp_path, monkeypatch):

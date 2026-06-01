@@ -72,11 +72,14 @@ class KuperService:
         if excludes is None:
             excludes = []
         headers = {"PRIVATE-TOKEN": token}
+        start_at = start_date.replace(tzinfo=datetime.timezone.utc)
         end_of_day = None
+        end_at = None
         if end_date:
             end_of_day = end_date.replace(
                 hour=23, minute=59, second=59, microsecond=999999
             )
+            end_at = end_of_day.replace(tzinfo=datetime.timezone.utc)
 
         projects_to_scan = {}
         skipped_repos = set()
@@ -117,8 +120,6 @@ class KuperService:
                 "updated_after": start_date.strftime("%Y-%m-%dT00:00:00Z"),
                 "per_page": 100,
             }
-            if end_of_day:
-                mr_params["updated_before"] = end_of_day.strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
                 response = self.http_client.get(
                     mr_url, headers=headers, params=mr_params, timeout=20
@@ -129,6 +130,7 @@ class KuperService:
                         if merge_commit_sha:
                             merge_shas.add(merge_commit_sha[:8])
                         projects_to_scan[pid]["branches"].add(mr.get("target_branch"))
+                        projects_to_scan[pid]["branches"].add(mr.get("source_branch"))
                         if mr.get("squash_commit_sha"):
                             squashed_shas.add(mr.get("squash_commit_sha")[:8])
 
@@ -149,9 +151,9 @@ class KuperService:
                                         continue
                                     if commit.get("author_email") == user_email:
                                         commit["project_id"] = pid
-                                        commit["target_branch"] = mr.get(
-                                            "target_branch"
-                                        )
+                                        commit["source_branch"] = mr.get(
+                                            "source_branch"
+                                        ) or mr.get("target_branch")
                                         mr_commits.append(commit)
                         except Exception:
                             pass
@@ -205,7 +207,23 @@ class KuperService:
         all_commits = []
         processed_shas = {}
 
+        def commit_created_at(commit):
+            return datetime.datetime.fromisoformat(
+                commit["created_at"].replace("Z", "+00:00")
+            )
+
+        def commit_is_in_period(commit):
+            created_at = commit_created_at(commit)
+            if created_at < start_at:
+                return False
+            if end_at and created_at > end_at:
+                return False
+            return True
+
         def process_commit(commit, pid, repo_name, branch, is_mr=False):
+            if not commit_is_in_period(commit):
+                return
+
             short_sha = commit["short_id"]
             if short_sha in processed_shas:
                 previous_branch = processed_shas[short_sha]
@@ -270,9 +288,7 @@ class KuperService:
             all_commits.append(
                 {
                     "repo_name": repo_name,
-                    "date": datetime.datetime.fromisoformat(
-                        commit["created_at"].replace("Z", "+00:00")
-                    ).strftime("%Y-%m-%d %H:%M"),
+                    "date": commit_created_at(commit).strftime("%Y-%m-%d %H:%M"),
                     "branch": branch,
                     "short_sha": short_sha,
                     "url": commit["web_url"],
@@ -286,7 +302,7 @@ class KuperService:
             repo_name = projects_to_scan.get(pid, {}).get(
                 "path_with_namespace", "Unknown"
             )
-            process_commit(commit, pid, repo_name, commit["target_branch"], is_mr=True)
+            process_commit(commit, pid, repo_name, commit["source_branch"], is_mr=True)
 
         for pid, repo_name, branch in active_branches:
             print(f"Fetching commits for '{repo_name}' on branch '{branch}'...")
