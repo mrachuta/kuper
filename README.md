@@ -46,4 +46,4 @@ optional arguments:
 
 ## Thanks
 
-To Gemini 2.5 PRO for fantastic job over the code xD
+To Gemini and Codex for fantastic job over the code.
