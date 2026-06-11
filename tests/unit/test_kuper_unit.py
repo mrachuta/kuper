@@ -204,6 +204,73 @@ def test_get_gitlab_commits_uses_end_date_for_gitlab_filters(monkeypatch):
     ]["until"] == "2026-04-21T23:59:59.999999"
 
 
+@pytest.mark.parametrize("branch_name", ["master", "feature/direct-push"])
+def test_get_gitlab_commits_scans_plain_branch_ref_from_direct_push(
+    monkeypatch, branch_name
+):
+    service = kuper.KuperService()
+    captured_repository_params = []
+
+    class DummyResponse:
+        def __init__(self, json_data, status_code=200):
+            self._json_data = json_data
+            self.status_code = status_code
+            self.links = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json_data
+
+    def fake_get(url, headers, params=None, timeout=None):
+        if url.endswith("/api/v4/events"):
+            return DummyResponse(
+                [
+                    {
+                        "project_id": 123,
+                        "push_data": {"ref": branch_name},
+                    }
+                ]
+            )
+        if url.endswith("/api/v4/projects/123/merge_requests"):
+            return DummyResponse([])
+        if url.endswith("/api/v4/projects?membership=true&per_page=100"):
+            return DummyResponse(
+                [{"id": 123, "path_with_namespace": "team/direct-repo"}]
+            )
+        if url.endswith("/api/v4/projects/123/repository/commits"):
+            captured_repository_params.append(params)
+            return DummyResponse(
+                [
+                    {
+                        "id": "abc123456789",
+                        "short_id": "abc12345",
+                        "author_email": "dev@example.com",
+                        "created_at": "2026-05-31T12:00:00Z",
+                        "web_url": "https://example/commit/abc12345",
+                        "message": "direct push to master",
+                    }
+                ]
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(kuper.requests, "get", fake_get)
+
+    commits = service.get_gitlab_commits(
+        "https://gitlab.example",
+        "token-1",
+        datetime.datetime(2026, 5, 30),
+        "dev@example.com",
+    )
+
+    assert len(commits) == 1
+    assert commits[0]["repo_name"] == "team/direct-repo"
+    assert commits[0]["branch"] == branch_name
+    assert commits[0]["short_sha"] == "abc12345"
+    assert captured_repository_params[0]["ref_name"] == branch_name
+
+
 def test_get_gitlab_commits_reports_mr_source_branch_and_filters_by_end_date(
     monkeypatch,
 ):

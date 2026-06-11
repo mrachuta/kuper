@@ -103,6 +103,15 @@ class KuperService:
                 for exclude in exclude_prefixes
             )
 
+        def branch_from_push_ref(push_ref):
+            if not push_ref:
+                return None
+            if push_ref.startswith("refs/heads/"):
+                return push_ref.replace("refs/heads/", "", 1)
+            if push_ref.startswith("refs/"):
+                return None
+            return push_ref
+
         events_params = {"after": start_date.strftime("%Y-%m-%d"), "per_page": 100}
         if end_date:
             events_params["before"] = (end_date + datetime.timedelta(days=1)).strftime(
@@ -121,9 +130,8 @@ class KuperService:
                         continue
                     if project_id not in projects_to_scan:
                         projects_to_scan[project_id] = {"branches": set()}
-                    push_ref = event.get("push_data", {}).get("ref")
-                    if push_ref and push_ref.startswith("refs/heads/"):
-                        branch = push_ref.replace("refs/heads/", "", 1)
+                    branch = branch_from_push_ref(event.get("push_data", {}).get("ref"))
+                    if branch:
                         projects_to_scan[project_id]["branches"].add(branch)
                 events_url = response.links.get("next", {}).get("url")
                 events_params = None
