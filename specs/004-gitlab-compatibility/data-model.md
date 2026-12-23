@@ -1,0 +1,17 @@
+# Data Model: GitLab Compatibility and Degraded Evidence
+
+All state is in memory for one reporting run. No schema, persistence, or public result-shape changes.
+
+| Entity | Fields and relationship | Validation and transitions |
+| --- | --- | --- |
+| Activity push | Activity ordinal, usable event ID if present, UTC timestamp, normalized project ID and branch, action, raw count presence/value, before and after tips | Ignore known out-of-period events and explicit tags before reference checks. Validate remaining inputs in FR-006 order. Use the existing deletion and invalid-tip rules first. Compare valid full tips case-insensitively. Equal tips + missing count or integer zero produce no rows; otherwise they produce an event gap. |
+| Project | Canonical positive decimal ID, `path_with_namespace`, inclusion decision | Reject booleans, null, non-integers and non-ASCII decimal text. Accept nonblank path from successful metadata before applying exclusions. Failed metadata or unknown path prevents downstream reads; exclusion itself is not a gap. |
+| Logical paginated read | Same-origin endpoint and fixed filters, request/page position, visited canonical targets, accumulated pages | Continue only on a validated next link. Append only decoded list pages; publish accumulated rows only after the final valid page. An invalid or failed page discards this lookup, not independent completed reads. |
+| Range capability | First eligible project and previous tip; `unchecked`, `supported`, `unsupported`, `unavailable` | Move from unchecked once, according to complete empty list, complete nonempty list, or read failure. Actual equal-tip events never affect probe state. |
+| Direct range result | `(project_id, before_sha, after_sha)` and complete list or typed read failure | Cache success and failure for the run; no union with MR-only evidence. Keep existing per-entry validation on a successfully read list. |
+| MR classification | `(project_id, commit_sha)`, full response state, generated decision and valid branch hints | Unavailable on failed or wrong-shape pages. Malformed if a complete list has a non-object item or either required field is missing or not null/full hex. Only after all records validate, recognize case-insensitive generated-result matches. Optional hints do not determine verification. Cache the evidence result independently of display scope. |
+| Read failure | Kind, safe context and cause; terminal decision when applicable | Separate HTTP/network, invalid JSON, wrong shape and continuation failures. Do not retain response or parser excerpts in user-facing diagnostics. Only terminal throttling sets the latch. |
+| Coverage gap | Existing `stage`, `scope`, `reason`, `description` | Deduplicate by `(stage, scope, reason)`, retain stable event/project scope and credential-safe descriptions. Required gaps cause incomplete status; optional detail failures do not add gaps. |
+| Retry decision and gate | Delay or terminal reason, first terminal failure, monotonic request starts | One retry per request/page if its delay is 0-60 seconds inclusive. Terminal state cannot be cleared within a run. At the one-second boundary an old start expires. A nonpositive computed wait causes a fresh eligibility check without sleeping. |
+
+See the [specification](spec.md) for precise acceptance cases and the [interface contract](contracts/gitlab-compatibility.md) for failure routing and request rules.
