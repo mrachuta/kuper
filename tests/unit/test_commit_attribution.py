@@ -1,5 +1,13 @@
 import pytest
-from support import FakeGitLab, FakeResponse, make_commit, make_push_event, run_collect
+from support import (
+    DecodeErrorResponse,
+    FakeGitLab,
+    FakeResponse,
+    NullJsonResponse,
+    make_commit,
+    make_push_event,
+    run_collect,
+)
 
 A = "a" * 40
 B = "b" * 40
@@ -472,3 +480,460 @@ def test_missing_or_malformed_merge_squash_classification_fields_are_incomplete(
         .endswith(f"/api/v4/projects/1/repository/commits/{commit_sha}/merge_requests")
     ]
     assert len(classification_calls) == 1
+
+
+# --- 004 regression coverage: E4 optional branch hints -----------------------
+
+
+def test_invalid_optional_branch_labels_are_ignored_and_valid_alias_target_wins():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_project(2, "aaa/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(
+            2, "other", sha("3"), sha("4"), "2026-12-22T10:00:00Z", event_id=2
+        )
+    )
+    gitlab.add_range(1, A, B, [make_commit(commit_sha)])
+    gitlab.add_range(2, sha("3"), sha("4"), [make_commit(commit_sha)])
+    gitlab.commit_mrs[("1", commit_sha)] = [
+        _classification_mr(
+            iid=10,
+            source_branch="a..b",
+            target_branch="refs/heads/main",
+        )
+    ]
+    gitlab.commit_mrs[("2", commit_sha)] = [
+        _classification_mr(
+            iid=11,
+            source_branch="refs/merge-requests/1/head",
+            target_branch="bad name",
+        )
+    ]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert len(result["commits"]) == 1
+    row = result["commits"][0]
+    assert row["sha"] == commit_sha
+    assert row["repo_name"] == "team/repo"
+    assert row["branch"] == "main"
+    assert not any(
+        gap["reason"] == "malformed classification response" for gap in result["gaps"]
+    )
+
+
+# --- 004 regression coverage: E2-E3 MR classification shape and fields -------
+
+
+def _classification_fixture(response=None):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "3" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, "3" * 40, [make_commit(commit_sha)])
+    if response is not None:
+        gitlab.commit_mrs[("1", commit_sha)] = response
+    return gitlab, commit_sha
+
+
+@pytest.mark.parametrize(
+    "response,expected_fragment,forbidden_fragment",
+    [
+        (NullJsonResponse(), "expected a list response", "invalid JSON response"),
+        (
+            FakeResponse({"unexpected": "object"}),
+            "expected a list response",
+            "invalid JSON response",
+        ),
+        ((404, {"message": "not found"}), "HTTP 404", "invalid JSON response"),
+        (DecodeErrorResponse(), "invalid JSON response", "parser excerpt"),
+    ],
+)
+def test_wrong_missing_or_undecodable_mr_list_is_unavailable_not_malformed(
+    response, expected_fragment, forbidden_fragment
+):
+    gitlab, _ = _classification_fixture(response)
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    reasons = {gap["reason"] for gap in result["gaps"]}
+    assert "commit classification unavailable" in reasons
+    assert "malformed classification response" not in reasons
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "commit classification unavailable"
+    )
+    assert gap["stage"] == "commit classification"
+    assert expected_fragment in gap["description"]
+    assert forbidden_fragment not in gap["description"]
+    assert "secret-token" not in gap["description"]
+
+
+def test_late_page_decode_failure_in_mr_list_is_unavailable_without_parser_text():
+    gitlab, commit_sha = _classification_fixture()
+    path = f"/api/v4/projects/1/repository/commits/{commit_sha}/merge_requests"
+    gitlab.sequences[path] = [
+        FakeResponse(
+            [_classification_mr()],
+            links={"next": {"url": path + "?page=2"}},
+        ),
+        DecodeErrorResponse(),
+    ]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "commit classification unavailable"
+    )
+    assert "invalid JSON response" in gap["description"]
+    assert "parser excerpt" not in gap["description"]
+    assert "secret-token" not in gap["description"]
+    matching_calls = [
+        call for call in gitlab.calls if call["url"].split("?", 1)[0].endswith(path)
+    ]
+    assert len(matching_calls) == 2
+
+
+def test_non_object_mr_item_is_malformed_even_with_valid_records():
+    gitlab, commit_sha = _classification_fixture(
+        [_classification_mr(), "not-an-object"]
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "malformed classification response"
+    )
+    assert gap["stage"] == "commit classification"
+    assert "non-object" in gap["description"]
+    assert "not-an-object" not in gap["description"]
+
+
+def test_empty_mr_list_is_valid_and_credits_ordinary_commit():
+    gitlab, commit_sha = _classification_fixture([])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [commit_sha]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("merge_commit_sha", "secret-field-value-913"),
+        ("squash_commit_sha", ""),
+        ("merge_commit_sha", "abc123"),
+        ("squash_commit_sha", "g" * 40),
+        ("merge_commit_sha", {"bad": True}),
+        ("squash_commit_sha", True),
+        ("merge_commit_sha", ["a"]),
+        ("squash_commit_sha", "1" * 39),
+    ],
+)
+def test_malformed_required_mr_field_values_are_safe_and_malformed(field, value):
+    gitlab, _ = _classification_fixture([_classification_mr(**{field: value})])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "malformed classification response"
+    )
+    assert gap["stage"] == "commit classification"
+    assert field in gap["description"]
+    if isinstance(value, str) and value:
+        assert value not in gap["description"]
+
+
+def test_malformed_record_takes_precedence_over_a_generated_match_in_the_list():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "3" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, "3" * 40, [make_commit(commit_sha)])
+    gitlab.commit_mrs[("1", commit_sha)] = [
+        _classification_mr(squash_commit_sha=commit_sha),
+        _classification_mr(iid=2, merge_commit_sha="bad"),
+    ]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "malformed classification response"
+    )
+    assert "merge_commit_sha" in gap["description"]
+
+
+@pytest.mark.parametrize("field", ["merge_commit_sha", "squash_commit_sha"])
+def test_case_insensitive_generated_match_is_excluded_while_ordinary_row_survives(
+    field,
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    generated_sha = sha("1")
+    ordinary_sha = sha("2")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "3" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        "3" * 40,
+        [make_commit(generated_sha), make_commit(ordinary_sha)],
+    )
+    gitlab.commit_mrs[("1", generated_sha)] = [
+        _classification_mr(**{field: generated_sha.upper()})
+    ]
+    gitlab.commit_mrs[("1", ordinary_sha)] = [_classification_mr()]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [ordinary_sha]
+
+
+def test_scoped_classification_cache_reuses_evidence_but_builds_scope_descriptions():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(
+            1, "main", "c" * 40, "d" * 40, "2026-12-22T10:00:00Z", event_id=2
+        )
+    )
+    gitlab.add_range(1, A, B, [make_commit(commit_sha)])
+    gitlab.events[-1]["push_data"]["commit_from"] = "e" * 40
+    gitlab.events[-1]["push_data"]["commit_to"] = "f" * 40
+    gitlab.add_range(1, "e" * 40, "f" * 40, [make_commit(commit_sha)])
+    gitlab.commit_mrs[("1", commit_sha)] = [_classification_mr(merge_commit_sha="bad")]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    path = f"/api/v4/projects/1/repository/commits/{commit_sha}/merge_requests"
+    matching_calls = [
+        call for call in gitlab.calls if call["url"].split("?", 1)[0].endswith(path)
+    ]
+    assert len(matching_calls) == 1
+    by_scope = {
+        gap["scope"]: gap["description"]
+        for gap in result["gaps"]
+        if gap["reason"] == "malformed classification response"
+    }
+    assert set(by_scope) == {
+        "team/repo@main event 1",
+        "team/repo@main event 2",
+    }
+    for scope, description in by_scope.items():
+        assert commit_sha[:8] in description
+        assert scope in description
+        assert "merge_commit_sha" in description
+
+
+# --- 004 convergence T029: malformed explicit next entries mean incomplete --
+
+
+def test_malformed_explicit_mr_next_entry_is_unavailable_not_empty_list():
+    gitlab, commit_sha = _classification_fixture()
+    path = f"/api/v4/projects/1/repository/commits/{commit_sha}/merge_requests"
+    gitlab.sequences[path] = [FakeResponse([], links={"next": {"url": ""}})]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "commit classification unavailable"
+    )
+    assert gap["scope"] == "team/repo@main event 1"
+    assert "malformed" in gap["description"]
+    assert not any(
+        gap["reason"] == "malformed classification response" for gap in result["gaps"]
+    )
+
+
+# --- 004 convergence T030: malformed-field diagnostics omit untrusted iid ---
+
+
+@pytest.mark.parametrize("mutation", ["missing", "malformed"])
+def test_malformed_mr_field_diagnostics_do_not_echo_untrusted_iid(mutation):
+    untrusted_iid = "untrusted-iid-913 <script>alert(1)</script>"
+    mr = _classification_mr(iid=untrusted_iid, merge_commit_sha="not-a-sha")
+    if mutation == "missing":
+        del mr["merge_commit_sha"]
+    gitlab, commit_sha = _classification_fixture([mr])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "malformed classification response"
+    )
+    assert gap["scope"] == "team/repo@main event 1"
+    assert "merge_commit_sha" in gap["description"]
+    assert untrusted_iid not in gap["description"]
+    assert "untrusted-iid-913" not in gap["description"]
+    assert "<script>" not in gap["description"]
+    assert "alert(1)" not in gap["description"]
+    assert commit_sha[:8] in gap["description"]
+
+
+# --- 004 convergence T031: interior refs branch hints ------------------------
+
+
+def test_interior_refs_target_hint_is_recognized_while_nested_refs_is_ignored():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_project(2, "aaa/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/refs/x",
+            A,
+            B,
+            "2026-12-22T09:00:00Z",
+            event_id=1,
+        )
+    )
+    gitlab.events.append(
+        make_push_event(
+            2,
+            "other",
+            sha("3"),
+            sha("4"),
+            "2026-12-22T10:00:00Z",
+            event_id=2,
+        )
+    )
+    gitlab.add_range(1, A, B, [make_commit(commit_sha)])
+    gitlab.add_range(2, sha("3"), sha("4"), [make_commit(commit_sha)])
+    gitlab.commit_mrs[("1", commit_sha)] = [
+        _classification_mr(
+            iid=20,
+            source_branch="refs/heads/refs/x",
+            target_branch="refs/heads/feature/refs/x",
+        )
+    ]
+    gitlab.commit_mrs[("2", commit_sha)] = [_classification_mr(iid=21)]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert len(result["commits"]) == 1
+    row = result["commits"][0]
+    assert row["sha"] == commit_sha
+    assert row["repo_name"] == "team/repo"
+    assert row["branch"] == "feature/refs/x"
+
+
+def test_nested_refs_target_hint_is_rejected_without_a_gap():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_project(2, "aaa/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(
+            2,
+            "other",
+            sha("3"),
+            sha("4"),
+            "2026-12-22T10:00:00Z",
+            event_id=2,
+        )
+    )
+    gitlab.add_range(1, A, B, [make_commit(commit_sha)])
+    gitlab.add_range(2, sha("3"), sha("4"), [make_commit(commit_sha)])
+    gitlab.commit_mrs[("1", commit_sha)] = [
+        _classification_mr(iid=22, target_branch="refs/heads/refs/x")
+    ]
+    gitlab.commit_mrs[("2", commit_sha)] = [_classification_mr(iid=23)]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert len(result["commits"]) == 1
+    row = result["commits"][0]
+    assert row["sha"] == commit_sha
+    assert row["repo_name"] == "aaa/repo"
+    assert row["branch"] == "other"
+
+
+# --- 004 convergence T033: oversized numeric pagination positions ------------
+
+
+def test_oversized_mr_page_position_is_unavailable_not_empty_classification():
+    huge_page = "9" * 5000
+    gitlab, commit_sha = _classification_fixture()
+    path = f"/api/v4/projects/1/repository/commits/{commit_sha}/merge_requests"
+    gitlab.sequences[path] = [
+        FakeResponse(
+            [],
+            links={"next": {"url": f"{path}?page={huge_page}"}},
+        )
+    ]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "commit classification unavailable"
+    )
+    assert gap["scope"] == "team/repo@main event 1"
+    assert "page position" in gap["description"]
+    matching_calls = [
+        call for call in gitlab.calls if call["url"].split("?", 1)[0].endswith(path)
+    ]
+    assert len(matching_calls) == 1
+    assert not any(
+        gap["reason"] == "malformed classification response" for gap in result["gaps"]
+    )

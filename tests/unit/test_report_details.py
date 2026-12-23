@@ -1,5 +1,12 @@
 import datetime
 
+from support import (
+    DecodeErrorResponse,
+    FakeGitLab,
+)
+from support import FakeResponse as SupportFakeResponse
+from support import make_commit, make_push_event, run_collect
+
 from kuper import gitlab_activity as kuper
 
 
@@ -181,3 +188,132 @@ def test_optional_diff_failure_retains_row_and_coverage():
     assert row["sha"] == "c" * 40
     assert row["detail"] == "unavailable"
     assert row["diff"] == ""
+
+
+# --- 004 regression coverage: T4 collector optional detail isolation --------
+
+
+def _two_commit_gitlab():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    first_sha = "1" * 40
+    second_sha = "2" * 40
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "main",
+            "a" * 40,
+            "3" * 40,
+            "2026-12-22T09:30:00Z",
+            event_id=1,
+        )
+    )
+    gitlab.add_range(
+        1,
+        "a" * 40,
+        "3" * 40,
+        [
+            make_commit(first_sha, message="First optional commit"),
+            make_commit(second_sha, message="Second optional commit"),
+        ],
+    )
+    return gitlab, first_sha, second_sha
+
+
+def _terminal_detail_response():
+    return SupportFakeResponse(
+        {"message": "too many requests"}, status_code=429, headers={}
+    )
+
+
+def test_terminal_throttle_in_optional_diff_marks_remaining_unavailable_cleanly():
+    gitlab, first_sha, second_sha = _two_commit_gitlab()
+    gitlab.diffs[("1", first_sha)] = _terminal_detail_response()
+
+    result = run_collect(gitlab, fetch_diffs=True)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
+    assert all(row["detail"] == "unavailable" for row in result["commits"])
+    assert all(row["diff"] == "" for row in result["commits"])
+    assert result["detail"] == "unavailable"
+    diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
+    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{first_sha}/diff"]
+    assert not any(
+        gap["reason"] == "terminal throttling stop" for gap in result["gaps"]
+    )
+
+
+def test_optional_diff_terminal_throttle_leaves_existing_incomplete_result_unchanged():
+    gitlab, first_sha, second_sha = _two_commit_gitlab()
+    invalid_branch = make_push_event(
+        2,
+        "main",
+        "a" * 40,
+        "9" * 40,
+        "2026-12-22T09:40:00Z",
+        event_id=9,
+    )
+    invalid_branch["push_data"]["ref"] = "refs/heads/a..b"
+    gitlab.events.append(invalid_branch)
+    gitlab.diffs[("1", first_sha)] = _terminal_detail_response()
+
+    result = run_collect(gitlab, fetch_diffs=True)
+
+    assert result["status"] == "incomplete"
+    assert {gap["reason"] for gap in result["gaps"]} == {"invalid branch reference"}
+    assert any(gap["scope"] == "project 2 event 9" for gap in result["gaps"])
+    assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
+    assert all(row["detail"] == "unavailable" for row in result["commits"])
+    assert result["detail"] == "unavailable"
+    diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
+    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{first_sha}/diff"]
+    assert not any(
+        gap["reason"] == "terminal throttling stop" for gap in result["gaps"]
+    )
+
+
+def test_nonterminal_diff_decode_failure_permits_later_diff_and_keeps_rows():
+    gitlab, first_sha, second_sha = _two_commit_gitlab()
+    gitlab.diffs[("1", first_sha)] = DecodeErrorResponse()
+    gitlab.diffs[("1", second_sha)] = SupportFakeResponse(
+        [
+            {
+                "old_path": "b.py",
+                "new_path": "b.py",
+                "diff": "+later-detail",
+                "new_file": False,
+            }
+        ]
+    )
+
+    result = run_collect(gitlab, fetch_diffs=True)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    rows = {row["sha"]: row for row in result["commits"]}
+    assert set(rows) == {first_sha, second_sha}
+    assert rows[first_sha]["detail"] == "unavailable"
+    assert rows[first_sha]["diff"] == ""
+    assert rows[second_sha]["detail"] == "available"
+    assert "+later-detail" in rows[second_sha]["diff"]
+    assert result["detail"] == "unavailable"
+    diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
+    assert diff_paths == [
+        f"/api/v4/projects/1/repository/commits/{first_sha}/diff",
+        f"/api/v4/projects/1/repository/commits/{second_sha}/diff",
+    ]
+
+
+def test_reporting_omitted_makes_no_diff_calls_for_multiple_commits():
+    gitlab, first_sha, second_sha = _two_commit_gitlab()
+
+    result = run_collect(gitlab, fetch_diffs=False)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["detail"] == "not_requested"
+    assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
+    assert all(row["detail"] == "not_requested" for row in result["commits"])
+    assert not any(path.endswith("/diff") for path in gitlab.paths())

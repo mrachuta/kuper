@@ -1,5 +1,7 @@
 import datetime
 import email.utils
+import json
+import urllib.parse
 
 import pytest
 import requests
@@ -37,6 +39,23 @@ class FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def make_real_response(
+    payload,
+    link_header=None,
+    status_code=200,
+    url="https://gitlab.example/api/v4/items",
+):
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = json.dumps(payload).encode("utf-8")
+    response.encoding = "utf-8"
+    response.headers["Content-Type"] = "application/json"
+    if link_header:
+        response.headers["Link"] = link_header
+    response.url = url
+    return response
 
 
 class RecordingClient:
@@ -77,7 +96,7 @@ def make_transport(clock, handler, **kwargs):
 def test_gate_allows_three_combined_request_starts_per_rolling_second():
     clock = FakeClock()
     transport, client = make_transport(
-        clock, lambda url, params, calls: FakeResponse([{"id": len(calls)}])
+        clock, lambda url, params, calls: FakeResponse({"id": len(calls)})
     )
 
     for _ in range(5):
@@ -99,7 +118,7 @@ def test_gate_allows_three_combined_request_starts_per_rolling_second():
 def test_gate_counts_profile_and_pagination_together_and_waits_boundary():
     clock = FakeClock()
     transport, client = make_transport(
-        clock, lambda url, params, calls: FakeResponse([{"id": 1}])
+        clock, lambda url, params, calls: FakeResponse({"id": 1})
     )
 
     transport.get_json("https://gitlab.example/api/v4/user")
@@ -414,3 +433,1088 @@ def test_genuine_marker_overlap_sanitizer_keeps_token_absent(token, text):
         assert "*" not in sanitized
     assert "[REDACTED]" in sanitized
     assert redact_secret_value(text, token) in sanitized
+
+
+# --- 004 regression coverage: read failures, continuation, retry and gate ----
+
+
+class DecodeErrorResponse(FakeResponse):
+    def __init__(self, detail="parser excerpt secret-token <b>markup</b>"):
+        super().__init__({})
+        self.detail = detail
+
+    def json(self):
+        raise ValueError(self.detail)
+
+
+class NullJsonResponse(FakeResponse):
+    def __init__(self, status_code=200, links=None, headers=None):
+        super().__init__({}, status_code=status_code, links=links, headers=headers)
+        self.payload = None
+
+    def json(self):
+        return None
+
+
+def parse_url_query(url):
+    pairs = urllib.parse.parse_qsl(
+        urllib.parse.urlsplit(url).query, keep_blank_values=True
+    )
+    return dict(pairs), pairs
+
+
+def test_decode_failure_is_typed_safe_and_never_retried_or_latched():
+    clock = FakeClock()
+    responses = [
+        DecodeErrorResponse(),
+        FakeResponse({"ok": True}),
+        FakeResponse([]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_json("/api/v4/user", context="user")
+
+    error = exc.value
+    assert error.kind == "invalid_json"
+    assert "invalid JSON response" in str(error)
+    assert "secret-token" not in str(error)
+    assert "parser excerpt" not in str(error)
+    assert "<b>" not in str(error)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+    # A fresh independent read still succeeds; decode failures never latch.
+    assert transport.get_json("/api/v4/user", context="user") == {"ok": True}
+    assert transport.get_paginated("/api/v4/items", context="items") == []
+    assert len(client.calls) == 3
+
+
+def test_paginated_decode_failure_on_first_or_later_page_discards_the_list():
+    for later in (False, True):
+        clock = FakeClock()
+        if later:
+            responses = [
+                FakeResponse([{"id": 1}], links={"next": {"url": "?page=2"}}),
+                DecodeErrorResponse(),
+            ]
+        else:
+            responses = [DecodeErrorResponse()]
+        transport, client = make_transport(
+            clock,
+            lambda url, params, calls, responses=responses: responses.pop(0),
+        )
+
+        with pytest.raises(GitLabTransportError) as exc:
+            transport.get_paginated("/api/v4/items", context="items")
+
+        assert exc.value.kind == "invalid_json"
+        assert "invalid JSON response" in str(exc.value)
+        assert "parser excerpt" not in str(exc.value)
+        assert len(client.calls) == (2 if later else 1)
+        assert clock.sleeps == []
+        assert transport.terminal_error is None
+
+
+def test_valid_json_null_is_a_wrong_shape_not_invalid_json_or_empty():
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock, lambda url, params, calls: NullJsonResponse()
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_json("/api/v4/user", context="user")
+    assert exc.value.kind == "wrong_shape"
+    assert "expected an object response" in str(exc.value)
+    assert "invalid JSON response" not in str(exc.value)
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+    assert exc.value.kind == "wrong_shape"
+    assert "expected a list response" in str(exc.value)
+    assert "invalid JSON response" not in str(exc.value)
+
+    assert len(client.calls) == 2
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_incorrect_top_level_shape_is_distinct_from_http_and_network_failures():
+    clock = FakeClock()
+    responses = [
+        FakeResponse([{"id": 1}]),
+        FakeResponse({"unexpected": "object"}),
+        FakeResponse({"message": "boom"}, status_code=500),
+    ]
+
+    def failing_client_get(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("network unavailable")
+
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    for call, expected_kind in [
+        (lambda: transport.get_json("/api/v4/user", context="user"), "wrong_shape"),
+        (
+            lambda: transport.get_paginated("/api/v4/items", context="items"),
+            "wrong_shape",
+        ),
+        (lambda: transport.get_json("/api/v4/user", context="user"), "http"),
+    ]:
+        with pytest.raises(GitLabTransportError) as exc:
+            call()
+        assert exc.value.kind == expected_kind
+        assert "invalid JSON response" not in str(exc.value)
+
+    network_clock = FakeClock()
+    network_transport = GitLabTransport(
+        "https://gitlab.example",
+        "secret-token",
+        http_client=type("Failing", (), {"get": staticmethod(failing_client_get)})(),
+        clock=network_clock.monotonic,
+        sleeper=network_clock.sleep,
+    )
+    with pytest.raises(GitLabTransportError) as exc:
+        network_transport.get_json("/api/v4/user", context="user")
+    assert exc.value.kind == "http"
+    assert transport.terminal_error is None
+    assert network_transport.terminal_error is None
+    assert len(client.calls) == 3
+
+
+def _pagination_handler(responses, seen):
+    def handler(url, params, calls):
+        seen.append((url, params))
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    return handler
+
+
+def test_pagination_accepts_absolute_root_query_relative_and_sparse_links():
+    cases = [
+        ("absolute", "https://gitlab.example/api/v4/items?page=2", False),
+        ("root_relative", "/api/v4/items?page=2", False),
+        ("query_relative", "?page=2", False),
+        ("sparse", "?page=2", True),
+    ]
+    for name, next_link, omit_filters in cases:
+        clock = FakeClock()
+        seen = []
+        first = FakeResponse([{"id": 1}], links={"next": {"url": next_link}})
+        transport, client = make_transport(
+            clock, _pagination_handler([first, FakeResponse([{"id": 2}])], seen)
+        )
+        params = {"per_page": 2}
+        if name != "sparse":
+            params = {"per_page": 2}
+        items = transport.get_paginated("/api/v4/items", params=params, context="items")
+        assert items == [{"id": 1}, {"id": 2}], name
+        assert len(client.calls) == 2, name
+        assert seen[0][1] == {"per_page": 2}
+        assert seen[1][1] is None
+        query, pairs = parse_url_query(client.calls[1]["url"])
+        assert query["page"] == "2", name
+        assert query["per_page"] == "2", name
+        assert pairs.count(("per_page", "2")) == 1
+        assert all(sleep > 0 for sleep in clock.sleeps)
+
+
+def test_pagination_with_configured_base_subpath_and_query_relative_link():
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            [{"id": 1}],
+            links={"next": {"url": "/gitlab/api/v4/items?page=2"}},
+        ),
+        FakeResponse([{"id": 2}]),
+    ]
+    client = RecordingClient(lambda url, params, calls: responses.pop(0), clock)
+    transport = GitLabTransport(
+        "https://gitlab.example/gitlab",
+        "secret-token",
+        http_client=client,
+        clock=clock.monotonic,
+        sleeper=clock.sleep,
+    )
+
+    items = transport.get_paginated(
+        "/api/v4/items", params={"per_page": 5}, context="items"
+    )
+
+    assert items == [{"id": 1}, {"id": 2}]
+    assert [
+        call["url"].split("gitlab.example", 1)[1].split("?")[0] for call in client.calls
+    ] == [
+        "/gitlab/api/v4/items",
+        "/gitlab/api/v4/items",
+    ]
+    query, _ = parse_url_query(client.calls[1]["url"])
+    assert query == {"per_page": "5", "page": "2"}
+
+
+def test_pagination_allows_explicit_matching_range_filter_and_empty_first_page():
+    clock = FakeClock()
+    ref = "a" * 40 + ".." + "b" * 40
+    first = FakeResponse(
+        [],
+        links={
+            "next": {
+                "url": "/api/v4/projects/1/repository/commits?page=2&ref_name=" + ref
+            }
+        },
+    )
+    seen = []
+    transport, client = make_transport(
+        clock,
+        _pagination_handler([first, FakeResponse([{"id": "c"}])], seen),
+    )
+    items = transport.get_paginated(
+        "/api/v4/projects/1/repository/commits",
+        params={"ref_name": ref, "per_page": 100},
+        context="range",
+    )
+    assert items == [{"id": "c"}]
+    query, pairs = parse_url_query(client.calls[1]["url"])
+    assert query == {"page": "2", "ref_name": ref, "per_page": "100"}
+    assert pairs.count(("ref_name", ref)) == 1
+
+
+@pytest.mark.parametrize(
+    "next_link,match",
+    [
+        ("/api/v4/other?page=2", "route"),
+        ("/api/v4/items?page=2&ref_name=x", "unexpected"),
+        ("/api/v4/items?page=2&after=2026-12-24", "filter"),
+        ("/api/v4/items?page=2&per_page=7", "filter"),
+        ("/api/v4/items?page=2&page=3", "duplicate"),
+        ("/api/v4/items?page=2&per_page=1&per_page=1", "duplicate"),
+        ("/api/v4/items?page=zero", "page"),
+        ("https://evil.example/api/v4/items?page=2", "off-origin"),
+        ("ftp://gitlab.example/api/v4/items?page=2", "off-origin"),
+        ("http://[broken", "malformed"),
+    ],
+)
+def test_rejected_next_targets_never_receive_a_request(next_link, match):
+    clock = FakeClock()
+    seen = []
+    transport, client = make_transport(
+        clock,
+        _pagination_handler(
+            [FakeResponse([{"id": 1}], links={"next": {"url": next_link}})], seen
+        ),
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated(
+            "/api/v4/items",
+            params={"after": "2026-12-21", "per_page": 100},
+            context="items",
+        )
+
+    assert exc.value.kind == "continuation"
+    assert match in str(exc.value)
+    assert len(client.calls) == 1
+    assert client.calls[0]["url"] == "https://gitlab.example/api/v4/items"
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_pagination_rejects_duplicate_next_keys_and_canonical_cycles():
+    clock = FakeClock()
+    responses = [
+        FakeResponse([{"id": 1}], links={"next": {"url": "?page=2"}}),
+        FakeResponse([{"id": 2}], links={"next": {"url": "?page=2"}}),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError, match="loop") as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert len(client.calls) == 2
+    assert transport.terminal_error is None
+
+    # Query order is canonicalised for cycle detection.
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            [{"id": 1}],
+            links={"next": {"url": "?per_page=2&page=2"}},
+        ),
+        FakeResponse(
+            [{"id": 2}],
+            links={"next": {"url": "?page=2&per_page=2"}},
+        ),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+    with pytest.raises(GitLabTransportError, match="loop"):
+        transport.get_paginated(
+            "/api/v4/items", params={"per_page": 2}, context="items"
+        )
+    assert len(client.calls) == 2
+
+
+def test_pagination_rejects_non_advancing_page_position():
+    clock = FakeClock()
+    seen = []
+    responses = [
+        FakeResponse([{"id": 1}], links={"next": {"url": "?page=3"}}),
+        FakeResponse([{"id": 2}], links={"next": {"url": "?page=2"}}),
+        FakeResponse([{"id": 3}]),
+    ]
+    transport, client = make_transport(clock, _pagination_handler(responses, seen))
+
+    with pytest.raises(GitLabTransportError, match="advance") as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert len(client.calls) == 2
+    assert parse_url_query(client.calls[1]["url"])[0]["page"] == "3"
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_pagination_rejects_equal_page_position_with_equivalent_spelling():
+    clock = FakeClock()
+    seen = []
+    responses = [
+        FakeResponse([{"id": 1}], links={"next": {"url": "?page=2"}}),
+        FakeResponse([{"id": 2}], links={"next": {"url": "?page=02"}}),
+        FakeResponse([{"id": 3}]),
+    ]
+    transport, client = make_transport(clock, _pagination_handler(responses, seen))
+
+    with pytest.raises(GitLabTransportError, match="advance") as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert len(client.calls) == 2
+    assert parse_url_query(client.calls[1]["url"])[0]["page"] == "2"
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_redirect_on_a_continuation_page_is_not_followed():
+    clock = FakeClock()
+    seen = []
+    responses = [
+        FakeResponse([{"id": 1}], links={"next": {"url": "?page=2"}}),
+        FakeResponse({"message": "moved"}, status_code=302),
+    ]
+    transport, client = make_transport(clock, _pagination_handler(responses, seen))
+    with pytest.raises(GitLabTransportError, match="redirect"):
+        transport.get_paginated("/api/v4/items", context="items")
+    assert len(client.calls) == 2
+    assert all(call["allow_redirects"] is False for call in client.calls)
+    assert transport.terminal_error is None
+
+
+# --- 004 regression coverage: Retry-After and terminal throttle policy -------
+
+
+def throttle_responses(*specs):
+    responses = []
+    for header_value, header_name in specs:
+        headers = {} if header_value is None else {header_name: header_value}
+        responses.append(
+            FakeResponse({"message": "too many"}, status_code=429, headers=headers)
+        )
+    responses.append(FakeResponse({"id": 1}))
+    return responses
+
+
+def run_retry_case(headers, wall_value=None, max_retry_delay=60.0):
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: headers.pop(0),
+        wall_clock=(lambda: wall_value) if wall_value is not None else None,
+        max_retry_delay=max_retry_delay,
+    )
+    return transport, client, clock
+
+
+def test_retry_after_accepts_mixed_case_header_and_trimmed_fractional_seconds():
+    for header_name in ("Retry-After", "retry-after", "RETRY-AFTER", "rEtRy-AfTeR"):
+        clock = FakeClock()
+        responses = throttle_responses((" 2.5 ", header_name))
+        transport, client = make_transport(
+            clock, lambda url, params, calls: responses.pop(0)
+        )
+
+        assert transport.get_json("/api/v4/user", context="user") == {"id": 1}
+        assert len(client.calls) == 2
+        assert clock.sleeps == [2.5]
+        assert client.calls[1]["at"] == pytest.approx(102.5)
+        assert transport.terminal_error is None
+
+
+def test_zero_retry_delay_retries_through_gate_without_a_retry_sleep():
+    clock = FakeClock()
+    responses = throttle_responses((" 0 ", "Retry-After"))
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    assert transport.get_json("/api/v4/user", context="user") == {"id": 1}
+    assert len(client.calls) == 2
+    assert clock.sleeps == []
+    assert client.calls[1]["at"] == 100.0
+
+
+def test_retry_after_http_dates_cover_supported_formats_and_wall_clock_cases():
+    now = datetime.datetime(2026, 12, 22, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    formats = [
+        email.utils.format_datetime(now + datetime.timedelta(seconds=5), usegmt=True),
+        "Tuesday, 22-Dec-26 12:00:05 GMT",
+        "Tue Dec 22 12:00:05 2026",
+    ]
+    for value in formats:
+        clock = FakeClock()
+        responses = throttle_responses((value, "Retry-After"))
+        transport, client = make_transport(
+            clock,
+            lambda url, params, calls: responses.pop(0),
+            wall_clock=lambda: now.timestamp(),
+        )
+        assert transport.get_json("/api/v4/user", context="user") == {"id": 1}
+        assert len(client.calls) == 2
+        assert clock.sleeps == [pytest.approx(5.0)]
+        assert client.calls[1]["at"] == pytest.approx(105.0)
+
+    for offset, expected_sleep in [(0, []), (-10, []), (60, [60.0])]:
+        clock = FakeClock()
+        value = email.utils.format_datetime(
+            now + datetime.timedelta(seconds=offset), usegmt=True
+        )
+        responses = throttle_responses((value, "Retry-After"))
+        transport, client = make_transport(
+            clock,
+            lambda url, params, calls: responses.pop(0),
+            wall_clock=lambda: now.timestamp(),
+        )
+        assert transport.get_json("/api/v4/user", context="user") == {"id": 1}
+        assert len(client.calls) == 2
+        assert clock.sleeps == [pytest.approx(x) for x in expected_sleep]
+        assert transport.terminal_error is None
+
+
+@pytest.mark.parametrize(
+    "value,expected_sleep",
+    [("0", []), ("60", [60.0]), ("0.0", []), ("+60", [60.0])],
+)
+def test_numeric_retry_cap_includes_zero_and_exactly_sixty(value, expected_sleep):
+    clock = FakeClock()
+    responses = throttle_responses((value, "Retry-After"))
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+    assert transport.get_json("/api/v4/user", context="user") == {"id": 1}
+    assert len(client.calls) == 2
+    assert clock.sleeps == [pytest.approx(sleep) for sleep in expected_sleep]
+    assert transport.terminal_error is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", "soon", "-1", "-0.5", "NaN", "inf", "+infinity", "-inf"],
+)
+def test_unusable_retry_delays_latch_unusable_terminal_cause(value):
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            {"message": "too many"},
+            status_code=429,
+            headers={} if value is None else {"Retry-After": value},
+        )
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_json("/api/v4/user", context="user")
+
+    assert "unusable retry delay" in str(exc.value)
+    assert "retry delay" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is not None
+    assert getattr(transport, "terminal_reason", None) == "unusable retry delay"
+
+
+@pytest.mark.parametrize("value", ["60.001", "61", "3600", "1e3"])
+def test_numeric_delays_above_cap_latch_exceeds_cap_cause(value):
+    clock = FakeClock()
+    responses = throttle_responses((value, "Retry-After"))
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_json("/api/v4/user", context="user")
+
+    assert "retry delay exceeds cap" in str(exc.value)
+    assert "cannot honor" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert getattr(transport, "terminal_reason", None) == "retry delay exceeds cap"
+
+
+def test_http_date_beyond_cap_and_exact_cap_boundary():
+    now = datetime.datetime(2026, 12, 22, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    for offset, expected_sleep, expected_reason in [
+        (60, [60.0], None),
+        (61, [], "retry delay exceeds cap"),
+    ]:
+        clock = FakeClock()
+        value = email.utils.format_datetime(
+            now + datetime.timedelta(seconds=offset), usegmt=True
+        )
+        responses = throttle_responses((value, "Retry-After"))
+        transport, client = make_transport(
+            clock,
+            lambda url, params, calls: responses.pop(0),
+            wall_clock=lambda: now.timestamp(),
+        )
+        if expected_reason is None:
+            assert transport.get_json("/api/v4/user", context="user") == {"id": 1}
+            assert clock.sleeps == [pytest.approx(60.0)]
+            assert transport.terminal_error is None
+        else:
+            with pytest.raises(GitLabTransportError) as exc:
+                transport.get_json("/api/v4/user", context="user")
+            assert expected_reason in str(exc.value)
+            assert clock.sleeps == []
+            assert getattr(transport, "terminal_reason", None) == expected_reason
+            assert len(client.calls) == 1
+
+
+def test_second_throttle_latches_repeated_throttle_regardless_of_header_and_no_wait():
+    for header_value in ("5", "0", None):
+        clock = FakeClock()
+        responses = [
+            FakeResponse(
+                {"message": "too many"},
+                status_code=429,
+                headers={"Retry-After": "2"},
+            ),
+            FakeResponse(
+                {"message": "too many"},
+                status_code=429,
+                headers={} if header_value is None else {"Retry-After": header_value},
+            ),
+        ]
+        transport, client = make_transport(
+            clock, lambda url, params, calls: responses.pop(0)
+        )
+
+        with pytest.raises(GitLabTransportError) as exc:
+            transport.get_json("/api/v4/user", context="user")
+
+        assert "repeated throttle" in str(exc.value)
+        assert "throttled again" in str(exc.value)
+        assert len(client.calls) == 2
+        assert clock.sleeps == [2.0]
+        assert getattr(transport, "terminal_reason", None) == "repeated throttle"
+
+        calls_after = len(client.calls)
+        with pytest.raises(GitLabTransportError):
+            transport.get_paginated("/api/v4/items", context="later")
+        assert len(client.calls) == calls_after
+        assert clock.sleeps == [2.0]
+
+
+def test_terminal_failure_wins_before_later_url_or_continuation_validation():
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            {"message": "too many"},
+            status_code=429,
+            headers={"Retry-After": "9999"},
+        )
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_json("/api/v4/user", context="user")
+    terminal_message = str(exc.value)
+    assert transport.terminal_error is not None
+    calls_at_terminal = len(client.calls)
+    sleeps_at_terminal = list(clock.sleeps)
+
+    for call in [
+        lambda: transport.get_json("https://evil.example/api/v4/user"),
+        lambda: transport.get_paginated("https://evil.example/api/v4/items"),
+        lambda: transport.get_paginated(
+            "/api/v4/items", params={"per_page": 2}, context="items"
+        ),
+    ]:
+        with pytest.raises(GitLabTransportError) as later:
+            call()
+        assert str(later.value) == terminal_message
+        assert later.value.kind == "terminal"
+
+    assert len(client.calls) == calls_at_terminal
+    assert clock.sleeps == sleeps_at_terminal
+
+
+def test_gate_boundary_before_exactly_at_and_after_rolling_expiry():
+    for due, expected_sleep, expected_start in [
+        (100.999, pytest.approx(0.001), pytest.approx(101.0)),
+        (101.0, None, 101.0),
+        (101.5, None, 101.5),
+    ]:
+        clock = FakeClock()
+        transport, client = make_transport(
+            clock, lambda url, params, calls: FakeResponse({"id": len(calls)})
+        )
+        for _ in range(3):
+            transport.get_json("/api/v4/user")
+        clock.now = due
+        transport.get_json("/api/v4/user")
+        starts = [call["at"] for call in client.calls]
+        assert starts[-1] == expected_start
+        assert len([s for s in starts if 0 <= starts[-1] - s < 1.0]) <= 3
+        if expected_sleep is None:
+            assert clock.sleeps == []
+        else:
+            assert clock.sleeps == [expected_sleep]
+        assert all(sleep > 0 for sleep in clock.sleeps)
+
+
+def test_shared_gate_counts_retry_and_pagination_pages_in_the_same_window():
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            {"message": "too many"},
+            status_code=429,
+            headers={"Retry-After": "0.5"},
+        ),
+        FakeResponse(
+            [{"id": 1}],
+            links={"next": {"url": "?page=2"}},
+        ),
+        FakeResponse([{"id": 2}], links={"next": {"url": "?page=3"}}),
+        FakeResponse([{"id": 3}]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    items = transport.get_paginated("/api/v4/items", context="items")
+
+    assert items == [{"id": 1}, {"id": 2}, {"id": 3}]
+    starts = [call["at"] for call in client.calls]
+    assert starts[0] == pytest.approx(100.0)
+    assert starts[1] == pytest.approx(100.5)
+    assert starts[2] == pytest.approx(100.5)
+    assert starts[3] == pytest.approx(101.0)
+    for index, start in enumerate(starts):
+        window = [other for other in starts[: index + 1] if 0 <= start - other < 1.0]
+        assert len(window) <= 3
+    assert all(sleep > 0 for sleep in clock.sleeps)
+    assert 0.0 not in clock.sleeps
+
+
+# --- 004 convergence T029: malformed explicit pagination next entries -------
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"next": {"url": ""}},
+        {"next": {"url": "   "}},
+        {"next": {}},
+        {"next": {"href": "?page=2"}},
+        {"next": {"url": None}},
+        {"next": {"url": 123}},
+        {"next": {"url": []}},
+        {"next": "not-an-object"},
+        {"next": None},
+        {"next": []},
+        ["not-a-mapping"],
+    ],
+)
+def test_malformed_explicit_next_entry_is_continuation_failure_not_complete(links):
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock, lambda url, params, calls: FakeResponse([], links=links)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert "malformed" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_absent_next_entry_still_finishes_an_empty_list():
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock, lambda url, params, calls: FakeResponse([], links={})
+    )
+
+    assert transport.get_paginated("/api/v4/items", context="items") == []
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+
+
+# --- 004 convergence T033: oversized numeric pagination positions ------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "9" * 5000,
+        "9" * 100,
+        "2147483648",
+        "0" * 5000,
+        "0",
+    ],
+)
+def test_oversized_or_unsafe_page_positions_are_typed_continuation_failures(value):
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            [],
+            links={"next": {"url": f"/api/v4/items?page={value}"}},
+        ),
+        FakeResponse([]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert "page position" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_maximum_safe_page_position_is_accepted_and_empty_page_finishes():
+    clock = FakeClock()
+    responses = [
+        FakeResponse(
+            [],
+            links={"next": {"url": "/api/v4/items?page=2147483647"}},
+        ),
+        FakeResponse([{"id": 9}]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    assert transport.get_paginated("/api/v4/items", context="items") == [{"id": 9}]
+    assert len(client.calls) == 2
+    query, _ = parse_url_query(client.calls[1]["url"])
+    assert query["page"] == "2147483647"
+
+
+# --- 004 convergence T035: multi-valued Link rel relation tokens ------------
+
+
+@pytest.mark.parametrize("rel", ["next last", "prev next last", "NEXT last"])
+def test_real_response_multivalued_link_rel_next_follows_later_page(rel):
+    clock = FakeClock()
+    first = make_real_response(
+        [],
+        link_header=("<https://gitlab.example/api/v4/items?page=2>; " f'rel="{rel}"'),
+    )
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    items = transport.get_paginated("/api/v4/items", context="items")
+
+    assert items == [{"id": 2}]
+    assert len(client.calls) == 2
+    query, _ = parse_url_query(client.calls[1]["url"])
+    assert query["page"] == "2"
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+@pytest.mark.parametrize(
+    "next_url, marker",
+    [
+        (
+            "https://evil.example/api/v4/items?page=2",
+            "refused off-origin",
+        ),
+        (
+            "/api/v4/items?page=" + "9" * 5000,
+            "page position",
+        ),
+        (
+            "/api/v4/items?page=2&page=3",
+            "duplicate query parameters",
+        ),
+    ],
+)
+def test_real_response_multivalued_link_next_target_is_validated(next_url, marker):
+    clock = FakeClock()
+    first = make_real_response(
+        [],
+        link_header=f'<{next_url}>; rel="next last"',
+    )
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert marker in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+# --- 004 convergence T036: ambiguous duplicate next Link relations ----------
+
+
+@pytest.mark.parametrize("rel", ["next", "next last"])
+def test_real_response_duplicate_next_link_relations_are_ambiguous(rel):
+    clock = FakeClock()
+    first = make_real_response(
+        [],
+        link_header=(
+            f'<https://gitlab.example/api/v4/items?page=2>; rel="{rel}", '
+            f'<https://gitlab.example/api/v4/items?page=3>; rel="{rel}"'
+        ),
+    )
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert "ambiguous" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+# --- 004 convergence T037: quoted semicolons in raw Link parameters ---------
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        'title="a;b"; rel="next"',
+        'title="a;b"; rel="next last"',
+        'rel="next"; title="a;b"',
+    ],
+)
+def test_real_response_quoted_semicolon_link_param_follows_next(params):
+    clock = FakeClock()
+    first = make_real_response(
+        [],
+        link_header=("<https://gitlab.example/api/v4/items?page=2>; " f"{params}"),
+    )
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    items = transport.get_paginated("/api/v4/items", context="items")
+
+    assert items == [{"id": 2}]
+    assert len(client.calls) == 2
+    query, _ = parse_url_query(client.calls[1]["url"])
+    assert query["page"] == "2"
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<https://gitlab.example/api/v4/items?page=2>; "
+        'title="unterminated; rel=next',
+        '<https://gitlab.example/api/v4/items?page=2>; rel="next"; badparam',
+        '<https://gitlab.example/api/v4/items?page=2>; rel="next"; rel="prev"',
+        "not a link",
+    ],
+)
+def test_real_response_malformed_link_header_is_typed_continuation_failure(header):
+    clock = FakeClock()
+    first = make_real_response([], link_header=header)
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert "malformed" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+# --- 004 convergence T038: Link anchor context overrides --------------------
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        "https://evil.example/api/v4/items?page=1",
+        "https://gitlab.example/api/v4/other",
+        "/api/v4/items?page=1",
+        "#other",
+    ],
+)
+def test_real_response_next_link_anchor_context_override_is_rejected(anchor):
+    clock = FakeClock()
+    first = make_real_response(
+        [],
+        link_header=(
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            f'rel="next"; anchor="{anchor}"'
+        ),
+    )
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_paginated("/api/v4/items", context="items")
+
+    assert exc.value.kind == "continuation"
+    assert "anchor" in str(exc.value)
+    assert len(client.calls) == 1
+    assert clock.sleeps == []
+    assert transport.terminal_error is None
+
+
+def test_real_response_next_link_anchor_matching_request_context_is_followed():
+    clock = FakeClock()
+    first = make_real_response(
+        [],
+        link_header=(
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            'rel="next"; anchor="https://gitlab.example/api/v4/items"'
+        ),
+    )
+    second = make_real_response([{"id": 2}])
+    responses = [first, second]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+
+    items = transport.get_paginated("/api/v4/items", context="items")
+
+    assert items == [{"id": 2}]
+    assert len(client.calls) == 2
+    query, _ = parse_url_query(client.calls[1]["url"])
+    assert query["page"] == "2"
+
+
+@pytest.mark.parametrize(
+    "anchor,accepted",
+    [
+        ("/api/v4/items", False),
+        ("/api/v4/items?ref_name=wrong&per_page=1", False),
+        ("/api/v4/items?ref_name=main&per_page=1", True),
+        ("?ref_name=main&per_page=1", True),
+    ],
+)
+def test_t039_anchor_uses_effective_query(anchor, accepted):
+    clock = FakeClock()
+    responses = [
+        make_real_response(
+            [],
+            link_header=f'<https://gitlab.example/api/v4/items?page=2>; rel="next"; anchor="{anchor}"',
+        ),
+        make_real_response([{"id": 2}]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+    if accepted:
+        assert transport.get_paginated(
+            "/api/v4/items", params={"ref_name": "main", "per_page": 1}
+        ) == [{"id": 2}]
+        assert len(client.calls) == 2
+    else:
+        with pytest.raises(GitLabTransportError) as exc:
+            transport.get_paginated(
+                "/api/v4/items", params={"ref_name": "main", "per_page": 1}
+            )
+        assert exc.value.kind == "continuation"
+        assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "query,accepted",
+    [
+        ("ref_name=a%2E%2Eb&per_page=1", True),
+        ("ref_name=a%2e%2eb&per_page=1", True),
+        ("ref_name=a%2E%2Ec&per_page=1", False),
+        ("ref_name=a%26x%3Db&per_page=1", False),
+    ],
+)
+def test_t040_anchor_percent_encoded_unreserved_query(query, accepted):
+    clock = FakeClock()
+    responses = [
+        make_real_response(
+            [],
+            link_header=(
+                '<https://gitlab.example/api/v4/items?page=2>; rel="next"; '
+                f'anchor="/api/v4/items?{query}"'
+            ),
+        ),
+        make_real_response([{"id": 2}]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+    if accepted:
+        assert transport.get_paginated(
+            "/api/v4/items", params={"ref_name": "a..b", "per_page": 1}
+        ) == [{"id": 2}]
+        assert len(client.calls) == 2
+    else:
+        with pytest.raises(GitLabTransportError) as exc:
+            transport.get_paginated(
+                "/api/v4/items", params={"ref_name": "a..b", "per_page": 1}
+            )
+        assert exc.value.kind == "continuation"
+        assert len(client.calls) == 1

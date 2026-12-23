@@ -42,6 +42,10 @@ DETAIL_AVAILABLE = "available"
 DETAIL_UNAVAILABLE = "unavailable"
 STATUS_COMPLETE = "complete"
 STATUS_INCOMPLETE = "incomplete"
+RANGE_CAPABILITY_UNCHECKED = "unchecked"
+RANGE_CAPABILITY_SUPPORTED = "supported"
+RANGE_CAPABILITY_UNSUPPORTED = "unsupported"
+RANGE_CAPABILITY_UNAVAILABLE = "unavailable"
 
 
 class KuperAPIError(RuntimeError):
@@ -676,11 +680,11 @@ def parse_timestamp(value):
         text = text[:-1] + "+00:00"
     try:
         moment = datetime.datetime.fromisoformat(text)
-    except ValueError:
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        return moment.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=datetime.timezone.utc)
-    return moment.astimezone(datetime.timezone.utc)
 
 
 def is_full_commit_id(value):
@@ -693,15 +697,62 @@ def is_zero_sha(value):
     return not value or set(str(value)) == {"0"}
 
 
+def normalize_positive_id(value):
+    """Return a canonical positive decimal ID string, or None when unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value <= 0:
+            return None
+        try:
+            return str(value)
+        except ValueError:
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[0-9]+", text):
+            normalized = text.lstrip("0")
+            if normalized:
+                return normalized
+    return None
+
+
+def _is_valid_git_branch_name(name):
+    if (
+        not name
+        or name == "@"
+        or name.startswith("-")
+        or name.startswith("/")
+        or name.endswith("/")
+        or name.endswith(".")
+        or ".." in name
+        or "@{" in name
+        or "//" in name
+    ):
+        return False
+    if any(ch in " ~^:?*[\\" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        return False
+    for part in name.split("/"):
+        if not part or part == "." or part.startswith(".") or part.endswith(".lock"):
+            return False
+    return True
+
+
 def branch_from_push_ref(push_ref):
     if not isinstance(push_ref, str) or not push_ref.strip():
         return None
     ref = push_ref.strip()
     if ref.startswith("refs/heads/"):
-        return ref[len("refs/heads/") :] or None
-    if ref.startswith("refs/"):
+        name = ref[len("refs/heads/") :]
+        if name == "refs" or name.startswith("refs/"):
+            return None
+    elif ref.startswith("refs/"):
         return None
-    return ref
+    else:
+        name = ref
+    if not _is_valid_git_branch_name(name):
+        return None
+    return name
 
 
 def format_diff(diff_list):
@@ -1016,53 +1067,75 @@ class KuperService:
             )
             if not looks_like_push:
                 continue
-            project_id = event.get("project_id")
-            pid = None if project_id in (None, "") else str(project_id)
-            event_id = event.get("id")
+            pid = normalize_positive_id(event.get("project_id"))
+            event_id = normalize_positive_id(event.get("id"))
+            event_ref = (
+                f"event {event_id}"
+                if event_id is not None
+                else f"activity entry {index}"
+            )
+            ref_type = ""
+            ref_text = None
+            if isinstance(push_data, dict):
+                raw_ref_type = push_data.get("ref_type")
+                if isinstance(raw_ref_type, str):
+                    ref_type = raw_ref_type.strip().lower()
+                raw_ref = push_data.get("ref")
+                if isinstance(raw_ref, str):
+                    ref_text = raw_ref.strip()
+            if ref_type == "tag" or (
+                isinstance(ref_text, str) and ref_text.startswith("refs/tags/")
+            ):
+                continue
             moment = parse_timestamp(event.get("created_at"))
-            if not pid:
+            if moment is not None and not period.contains(moment):
+                continue
+            if pid is None:
                 add_gap(
                     "discovery",
-                    f"event {event_id}",
+                    event_ref,
                     "missing project reference",
-                    "A push event lacks a project reference, so its repository "
-                    "cannot be scoped or verified.",
+                    "A push event lacks a usable project reference, so its "
+                    "repository cannot be scoped or verified.",
                 )
                 continue
             if moment is None:
                 add_gap(
                     "discovery",
-                    f"project {pid} event {event_id}",
+                    f"project {pid} {event_ref}",
                     "missing event timestamp",
                     "A push event lacks a usable timestamp, so in-period "
                     "membership cannot be verified.",
                 )
                 continue
-            if not period.contains(moment):
-                continue
             if not isinstance(push_data, dict):
                 add_gap(
                     "discovery",
-                    f"project {pid} event {event_id}",
+                    f"project {pid} {event_ref}",
                     "missing push metadata",
                     "A push event carries no push_data block, so its branch "
                     "and range cannot be verified.",
                 )
                 continue
             ref = push_data.get("ref")
-            ref_type = str(push_data.get("ref_type") or "").strip().lower()
-            if ref_type == "tag" or (
-                isinstance(ref, str) and ref.startswith("refs/tags/")
-            ):
+            if not isinstance(ref, str) or not ref.strip():
+                add_gap(
+                    "discovery",
+                    f"project {pid} {event_ref}",
+                    "missing branch reference",
+                    "A push event does not identify a branch, so KUPer cannot "
+                    "choose a bounded branch to verify.",
+                )
                 continue
             branch = branch_from_push_ref(ref)
             if not branch:
                 add_gap(
                     "discovery",
-                    f"project {pid} event {event_id}",
-                    "missing branch reference",
-                    "A push event does not identify a branch, so KUPer cannot "
-                    "choose a bounded branch to verify.",
+                    f"project {pid} {event_ref}",
+                    "invalid branch reference",
+                    "A push event identifies a branch reference that is not a "
+                    "valid Git branch name, so KUPer cannot choose a bounded "
+                    "branch to verify.",
                 )
                 continue
             before = push_data.get("commit_from", push_data.get("before"))
@@ -1070,12 +1143,14 @@ class KuperService:
             pushes.append(
                 {
                     "event_id": event_id,
+                    "activity_ordinal": index,
                     "project_id": pid,
                     "branch": branch,
                     "timestamp": moment,
                     "action": str(push_data.get("action") or "").strip().lower(),
                     "action_name": action_name,
                     "commit_count": push_data.get("commit_count"),
+                    "commit_count_present": "commit_count" in push_data,
                     "before": before.strip() if isinstance(before, str) else None,
                     "after": after.strip() if isinstance(after, str) else None,
                 }
@@ -1147,16 +1222,21 @@ class KuperService:
 
         # 3. Direct push-range evidence via revision-range commit lists. This
         # avoids diff-producing compare responses when optional diffs are off.
-        range_support = None
+        range_support = RANGE_CAPABILITY_UNCHECKED
         range_cache = {}
         classification_cache = {}
 
         def ensure_range_support(pid, sample_sha):
             nonlocal range_support
-            if range_support is not None:
-                return range_support
+            if range_support == RANGE_CAPABILITY_SUPPORTED:
+                return True
+            if range_support in {
+                RANGE_CAPABILITY_UNSUPPORTED,
+                RANGE_CAPABILITY_UNAVAILABLE,
+            }:
+                return False
             if transport.terminal_error is not None:
-                range_support = False
+                range_support = RANGE_CAPABILITY_UNAVAILABLE
                 return False
             try:
                 probe = transport.get_paginated(
@@ -1168,7 +1248,7 @@ class KuperService:
                     context="push range capability check",
                 )
             except GitLabTransportError as error:
-                range_support = False
+                range_support = RANGE_CAPABILITY_UNAVAILABLE
                 add_gap(
                     "push evidence",
                     "push range capability",
@@ -1179,7 +1259,7 @@ class KuperService:
                 )
                 return False
             if probe:
-                range_support = False
+                range_support = RANGE_CAPABILITY_UNSUPPORTED
                 add_gap(
                     "push evidence",
                     "push range capability",
@@ -1190,7 +1270,7 @@ class KuperService:
                     "back to diff-producing repository comparisons.",
                 )
                 return False
-            range_support = True
+            range_support = RANGE_CAPABILITY_SUPPORTED
             return True
 
         def read_range(pid, before, after):
@@ -1212,7 +1292,7 @@ class KuperService:
             range_cache[key] = ("ok", entries)
             return range_cache[key]
 
-        def classify_commit(pid, sha, scope_label):
+        def classify_commit(pid, sha):
             key = (pid, sha)
             if key in classification_cache:
                 return classification_cache[key]
@@ -1230,41 +1310,49 @@ class KuperService:
                 classification = {
                     "status": "unavailable",
                     "reason": "commit classification unavailable",
-                    "description": (
-                        f"Could not verify whether commit {sha[:8]} in "
-                        f"{scope_label} is a generated merge or squash result: "
-                        f"{error}"
-                    ),
+                    "detail": str(error),
                 }
                 classification_cache[key] = classification
                 return classification
             if not isinstance(data, list):
                 classification = {
                     "status": "unavailable",
-                    "reason": "malformed classification response",
-                    "description": (
-                        f"Merge request classification for commit {sha[:8]} in "
-                        f"{scope_label} was not a list; generated result status "
-                        "cannot be verified."
-                    ),
+                    "reason": "commit classification unavailable",
+                    "detail": "expected a list response",
                 }
                 classification_cache[key] = classification
                 return classification
-            merge_requests = []
-            malformed = False
             for item in data:
                 if not isinstance(item, dict):
-                    malformed = True
-                    continue
-                merge_requests.append(item)
-            if malformed:
+                    classification = {
+                        "status": "unavailable",
+                        "reason": "malformed classification response",
+                        "detail": (
+                            "contained a non-object entry; generated result "
+                            "status cannot be verified."
+                        ),
+                    }
+                    classification_cache[key] = classification
+                    return classification
+            field_problems = []
+            for merge_request in data:
+                for field in ("merge_commit_sha", "squash_commit_sha"):
+                    if field not in merge_request:
+                        field_problems.append(f"missing {field}")
+                        continue
+                    value = merge_request[field]
+                    if value is None:
+                        continue
+                    if not is_full_commit_id(value):
+                        field_problems.append(f"malformed {field}")
+            if field_problems:
                 classification = {
                     "status": "unavailable",
                     "reason": "malformed classification response",
-                    "description": (
-                        f"Merge request classification for commit {sha[:8]} in "
-                        f"{scope_label} contained a non-object entry; generated "
-                        "result status cannot be verified."
+                    "detail": (
+                        "had missing or malformed merge/squash fields "
+                        f"({'; '.join(field_problems)}); generated result "
+                        "status cannot be established."
                     ),
                 }
                 classification_cache[key] = classification
@@ -1272,46 +1360,17 @@ class KuperService:
             generated = False
             target_branches = set()
             source_branches = set()
-            field_problems = []
-            for merge_request in merge_requests:
+            for merge_request in data:
                 for field in ("merge_commit_sha", "squash_commit_sha"):
-                    if field not in merge_request:
-                        field_problems.append(
-                            f"iid {merge_request.get('iid', 'unknown')} is "
-                            f"missing {field}"
-                        )
-                        continue
                     value = merge_request[field]
-                    if value is None:
-                        continue
-                    if not is_full_commit_id(value):
-                        field_problems.append(
-                            f"iid {merge_request.get('iid', 'unknown')} has "
-                            f"malformed {field}"
-                        )
-                        continue
-                    if value.strip().lower() == sha:
+                    if isinstance(value, str) and value.lower() == sha.lower():
                         generated = True
-            if field_problems:
-                classification = {
-                    "status": "unavailable",
-                    "reason": "malformed classification response",
-                    "description": (
-                        f"Merge request classification for commit {sha[:8]} in "
-                        f"{scope_label} had missing or malformed merge/squash "
-                        f"fields ({'; '.join(field_problems)}); generated "
-                        "result status cannot be established."
-                    ),
-                }
-                classification_cache[key] = classification
-                return classification
-            for merge_request in merge_requests:
-                source_branch = merge_request.get("source_branch")
-                target_branch = merge_request.get("target_branch")
-                if isinstance(source_branch, str) and source_branch.strip():
-                    source_branches.add(source_branch.strip())
-                if isinstance(target_branch, str) and target_branch.strip():
-                    target_branches.add(target_branch.strip())
+                source_branch = branch_from_push_ref(merge_request.get("source_branch"))
+                target_branch = branch_from_push_ref(merge_request.get("target_branch"))
+                if source_branch:
+                    source_branches.add(source_branch)
+                if target_branch:
+                    target_branches.add(target_branch)
             classification = {
                 "status": "ok",
                 "generated": generated,
@@ -1330,11 +1389,11 @@ class KuperService:
                 continue
             path = projects[pid]["path"]
             branch = push["branch"]
-            event_label = (
-                f"{path}@{branch} event {push['event_id']}"
-                if push.get("event_id") is not None
-                else f"{path}@{branch}"
-            )
+            event_label = f"{path}@{branch}"
+            if push.get("event_id") is not None:
+                event_label = f"{event_label} event {push['event_id']}"
+            elif push.get("activity_ordinal") is not None:
+                event_label = f"{event_label} activity entry {push['activity_ordinal']}"
             action = push["action"]
             action_name = push.get("action_name", "")
             before, after = push["before"], push["after"]
@@ -1426,6 +1485,22 @@ class KuperService:
                 continue
             before = before.lower()
             if before == after:
+                if push.get("commit_count_present"):
+                    commit_count = push.get("commit_count")
+                    if not (
+                        isinstance(commit_count, int)
+                        and not isinstance(commit_count, bool)
+                        and commit_count == 0
+                    ):
+                        add_gap(
+                            "push evidence",
+                            event_label,
+                            "contradictory equal-tip evidence",
+                            "The push event reports equal before and after "
+                            "commits but declares a commit count that is not "
+                            "integer zero, so whether it added commits cannot "
+                            "be verified.",
+                        )
                 continue
             if not ensure_range_support(pid, before):
                 add_gap(
@@ -1504,13 +1579,24 @@ class KuperService:
                 author_email = entry.get("author_email").strip().lower()
                 if author_email not in allowed_emails:
                     continue
-                classification = classify_commit(pid, sha, event_label)
+                classification = classify_commit(pid, sha)
                 if classification["status"] != "ok":
+                    if classification["reason"] == "commit classification unavailable":
+                        description = (
+                            f"Could not verify whether commit {sha[:8]} in "
+                            f"{event_label} is a generated merge or squash "
+                            f"result: {classification['detail']}"
+                        )
+                    else:
+                        description = (
+                            f"Merge request classification for commit {sha[:8]} "
+                            f"in {event_label} {classification['detail']}"
+                        )
                     add_gap(
                         "commit classification",
                         event_label,
                         classification["reason"],
-                        classification["description"],
+                        description,
                     )
                     if transport.terminal_error is not None:
                         break
@@ -1598,6 +1684,8 @@ class KuperService:
                 f"{transport.terminal_error}",
             )
 
+        status = STATUS_INCOMPLETE if gaps else STATUS_COMPLETE
+
         # 5. Optional details strictly after commit coverage is determined.
         detail_state = DETAIL_NOT_REQUESTED
         if fetch_diffs:
@@ -1637,7 +1725,6 @@ class KuperService:
                             remaining["detail"] = DETAIL_UNAVAILABLE
                         break
 
-        status = STATUS_INCOMPLETE if gaps else STATUS_COMPLETE
         scope_pairs = sorted(
             f"{projects[pid]['path']}@{branch}"
             for pid in included_pids

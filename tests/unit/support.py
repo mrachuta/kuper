@@ -1,8 +1,11 @@
 """Small shared fakes for offline unit tests of the KUPer collector."""
 
 import datetime
+import json
 import re
 from urllib.parse import parse_qs, urlparse
+
+import requests
 
 from kuper import gitlab_activity as kuper
 
@@ -38,6 +41,46 @@ class FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class DecodeErrorResponse(FakeResponse):
+    """A response whose JSON decoder fails with parser text that must not leak."""
+
+    def __init__(self, detail="parser excerpt secret-token <b>markup</b>"):
+        super().__init__({})
+        self.detail = detail
+
+    def json(self):
+        raise ValueError(self.detail)
+
+
+class NullJsonResponse(FakeResponse):
+    """A response whose body is valid JSON ``null``."""
+
+    def __init__(self, status_code=200, links=None, headers=None):
+        super().__init__({}, status_code=status_code, links=links, headers=headers)
+        self.payload = None
+
+    def json(self):
+        return None
+
+
+def make_real_response(
+    payload,
+    link_header=None,
+    status_code=200,
+    url="https://gitlab.example/api/v4/items",
+):
+    """A real requests.Response with JSON content and an optional Link header."""
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = json.dumps(payload).encode("utf-8")
+    response.encoding = "utf-8"
+    response.headers["Content-Type"] = "application/json"
+    if link_header:
+        response.headers["Link"] = link_header
+    response.url = url
+    return response
 
 
 def make_commit(
@@ -169,7 +212,7 @@ class FakeGitLab:
             raise value
         if callable(value):
             value = value(params)
-        if isinstance(value, FakeResponse):
+        if isinstance(value, (FakeResponse, requests.Response)):
             return value
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], int):
             return FakeResponse(value[1], status_code=value[0])
@@ -221,6 +264,12 @@ class FakeGitLab:
                 )
             before, after = ref_name.split("..", 1)
             if before == after:
+                key = (pid, before, after)
+                if key in self.range_sequences:
+                    sequence = self.range_sequences[key]
+                    if not sequence:
+                        raise AssertionError(f"Exhausted range responses for {key}")
+                    return self._resolve(sequence.pop(0), params)
                 if self.unsupported_range:
                     return FakeResponse([make_commit("0" * 40)])
                 return FakeResponse([])

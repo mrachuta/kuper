@@ -440,15 +440,18 @@ from kuper.gitlab_transport import GitLabTransport
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "unit"))
 from support import (  # noqa: E402
+    DecodeErrorResponse,
     FakeClock,
     FakeGitLab,
     FakeResponse,
+    NullJsonResponse,
     make_commit,
     make_push_event,
     run_collect,
 )
 
 A = "a" * 40
+B = "b" * 40
 
 
 def sha(char):
@@ -3625,3 +3628,857 @@ def test_unmatched_stdout_prefix_survives_stderr_write_and_redacts_later_complet
     assert "stderr-safe" not in proc.stdout
     assert "Traceback" not in combined
     assert html_reports(workdir) == []
+
+
+# --- 004 regression coverage: CLI boundary R6 continuation and scope --------
+
+
+def test_cli_rejects_unrelated_same_origin_next_target_and_preserves_rows(
+    monkeypatch, tmp_path, capsys
+):
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    token = "dummy-r6-token-5001"
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_project(2, "archive/old")
+    gitlab.add_project(3, "team/fail")
+    surviving = make_commit(
+        sha("1"),
+        message="Verified surviving row",
+        web_url="https://gitlab.example/team/repo/-/commit/" + sha("1"),
+    )
+    rejected = make_commit(
+        sha("2"),
+        message="Row from rejected continuation",
+        web_url="https://gitlab.example/team/fail/-/commit/" + sha("2"),
+    )
+    failing_event = make_push_event(
+        3, "main", A, sha("3"), f"{today}T09:20:00Z", event_id=3
+    )
+    gitlab.events.extend(
+        [
+            make_push_event(1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1),
+            make_push_event(2, "main", A, sha("2"), f"{today}T09:10:00Z", event_id=2),
+            failing_event,
+        ]
+    )
+    gitlab.add_range(1, A, sha("1"), [surviving])
+    gitlab.ranges[("3", A, sha("3"))] = FakeResponse(
+        [rejected],
+        links={"next": {"url": "/api/v4/projects/3/merge_requests?page=2"}},
+    )
+    write_config_file(tmp_path / "config.yaml", token, excludes=["archive/old"])
+    install_real_config_cli(monkeypatch, tmp_path, clock, gitlab)
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    assert "Coverage status: incomplete" in combined
+    assert "No qualifying commits found within the verified scope." not in combined
+    assert sha("1")[:8] in combined
+    assert rejected["message"] not in combined
+    assert token not in combined
+    assert (
+        "GAP [push evidence] team/fail@main event 3: unverified push range" in combined
+    )
+    scope_line = _scope_line(captured.out)
+    assert "projects team/fail, team/repo" in scope_line
+    assert "projects archive/old" not in scope_line
+
+    paths = gitlab.paths()
+    assert "/api/v4/projects/3/merge_requests" not in paths
+    assert not any(path.startswith("/api/v4/projects/2/repository") for path in paths)
+    assert not any(
+        path.startswith("/api/v4/projects/3/repository/compare") for path in paths
+    )
+    assert not any(path == "/api/v4/projects/1/merge_requests" for path in paths)
+    assert "/api/v4/projects/2" in paths
+    assert all(
+        call["url"].startswith("https://gitlab.example/") for call in gitlab.calls
+    )
+    assert all(call["headers"] == {"PRIVATE-TOKEN": token} for call in gitlab.calls)
+    for call in gitlab.calls:
+        assert token not in call["url"]
+        assert token not in str(call["params"])
+
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert surviving["message"] in html_report
+    assert rejected["message"] not in html_report
+    assert (
+        "GAP [push evidence] team/fail@main event 3: unverified push range"
+        in html_report
+    )
+    assert token not in html_report
+
+
+# --- 004 regression coverage: E1/E6 CLI read-stage routing and output -------
+
+
+E1_STAGES = [
+    ("events_first", "decode"),
+    ("events_first", "null"),
+    ("events_later", "decode"),
+    ("events_later", "null"),
+    ("project_metadata", "decode"),
+    ("project_metadata", "null"),
+    ("probe", "decode"),
+    ("probe", "null"),
+    ("actual_range", "decode"),
+    ("actual_range", "null"),
+    ("classification", "decode"),
+    ("classification", "null"),
+]
+
+
+def _stage_setup(stage, payload_kind, token):
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    detail = f"decoder {token} parser excerpt <script>alert(1)</script>"
+    payload = (
+        DecodeErrorResponse(detail) if payload_kind == "decode" else NullJsonResponse()
+    )
+    if stage in {"events_first", "events_later"}:
+        if stage == "events_first":
+            gitlab.sequences["/api/v4/events"] = [payload]
+        else:
+            gitlab.add_project(1, "team/repo")
+            event = make_push_event(
+                1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1
+            )
+            gitlab.sequences["/api/v4/events"] = [
+                FakeResponse([event], links={"next": {"url": "/api/v4/events?page=2"}}),
+                payload,
+            ]
+    elif stage == "project_metadata":
+        gitlab.add_project(1, "team/repo")
+        gitlab.events.append(
+            make_push_event(1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.overrides["/api/v4/projects/1"] = payload
+    elif stage == "probe":
+        gitlab.add_project(1, "team/repo")
+        gitlab.events.append(
+            make_push_event(1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.range_sequences[("1", A, A)] = [payload]
+    elif stage == "actual_range":
+        gitlab.add_project(1, "team/repo")
+        gitlab.events.append(
+            make_push_event(1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.range_sequences[("1", A, sha("1"))] = [payload]
+    else:
+        gitlab.add_project(1, "team/repo")
+        commit_sha = sha("1")
+        gitlab.events.append(
+            make_push_event(1, "main", A, commit_sha, f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.add_range(1, A, commit_sha, [make_commit(commit_sha)])
+        gitlab.commit_mrs[("1", commit_sha)] = payload
+    return gitlab
+
+
+@pytest.mark.parametrize("stage,payload_kind", E1_STAGES)
+def test_cli_read_stage_decode_and_shape_failures_route_to_safe_matching_gaps(
+    monkeypatch, tmp_path, capsys, stage, payload_kind
+):
+    token = "dummy-e1-token-6001"
+    gitlab = _stage_setup(stage, payload_kind, token)
+    expected = {
+        "events_first": (
+            "activity",
+            "https://gitlab.example events",
+            "push activity unavailable",
+        ),
+        "events_later": (
+            "activity",
+            "https://gitlab.example events",
+            "push activity unavailable",
+        ),
+        "project_metadata": (
+            "project metadata",
+            "project 1",
+            "metadata unavailable",
+        ),
+        "probe": (
+            "push evidence",
+            "push range capability",
+            "push range API unavailable",
+        ),
+        "actual_range": (
+            "push evidence",
+            "team/repo@main event 1",
+            "unverified push range",
+        ),
+        "classification": (
+            "commit classification",
+            "team/repo@main event 1",
+            "commit classification unavailable",
+        ),
+    }[stage]
+    expected_stage, expected_scope, expected_reason = expected
+    if stage in {"probe", "actual_range", "classification"}:
+        fragment = (
+            "invalid JSON response"
+            if payload_kind == "decode"
+            else "expected a list response"
+        )
+    elif stage == "project_metadata":
+        fragment = (
+            "invalid JSON response"
+            if payload_kind == "decode"
+            else "expected an object response"
+        )
+    else:
+        fragment = (
+            "invalid JSON response"
+            if payload_kind == "decode"
+            else "expected a list response"
+        )
+    write_config_file(tmp_path / "config.yaml", token)
+    install_real_config_cli(monkeypatch, tmp_path, gitlab.clock, gitlab)
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert _cli_exit_status(exc) == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    gap_line = f"GAP [{expected_stage}] {expected_scope}: {expected_reason}"
+    assert "Coverage status: incomplete" in combined
+    assert gap_line in combined
+    assert "No qualifying commits found within the verified scope." not in combined
+    assert "Report generated:" in combined
+    assert fragment in combined
+    assert token not in combined
+    assert "parser excerpt" not in combined
+    assert "<script>alert(1)</script>" not in combined
+    assert "alert(1)" not in combined
+    if payload_kind == "null":
+        assert "invalid JSON response" not in combined
+
+    paths = gitlab.paths()
+    assert paths[0] == "/api/v4/user"
+    assert all(
+        call["url"].startswith("https://gitlab.example/") for call in gitlab.calls
+    )
+    assert all(call["headers"] == {"PRIVATE-TOKEN": token} for call in gitlab.calls)
+    assert all(call["allow_redirects"] is False for call in gitlab.calls)
+    assert not any("/repository/compare" in path for path in paths)
+    assert not any(path.endswith("/diff") for path in paths)
+    if stage in {"events_first", "events_later"}:
+        assert not any(path.startswith("/api/v4/projects") for path in paths)
+        if stage == "events_later":
+            assert len([path for path in paths if path == "/api/v4/events"]) == 2
+    elif stage == "project_metadata":
+        assert not any(
+            path.startswith("/api/v4/projects/1/repository") for path in paths
+        )
+    elif stage in {"probe", "actual_range"}:
+        assert not any("/repository/commits/" in path for path in paths)
+        assert not any("/merge_requests" in path for path in paths)
+    else:
+        assert "/api/v4/projects/1/merge_requests" not in paths
+
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert gap_line in html_report
+    assert fragment in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+    assert token not in html_report
+    assert "parser excerpt" not in html_report
+    assert "<script>alert(1)</script>" not in html_report
+
+
+@pytest.mark.parametrize("payload_kind", ["decode", "null"])
+def test_cli_profile_decode_or_shape_failure_is_fatal_without_artifact(
+    monkeypatch, tmp_path, capsys, payload_kind
+):
+    token = "dummy-profile-token-6002"
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    detail = f"decoder {token} parser excerpt <script>alert(1)</script>"
+    gitlab.sequences["/api/v4/user"] = [
+        DecodeErrorResponse(detail) if payload_kind == "decode" else NullJsonResponse()
+    ]
+    write_config_file(tmp_path / "config.yaml", token)
+    install_real_config_cli(monkeypatch, tmp_path, clock, gitlab)
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert _cli_exit_status(exc) == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    assert "Could not fetch user profile" in combined
+    assert "Fetching commits" not in combined
+    assert "Report generated:" not in combined
+    assert "Coverage status:" not in combined
+    assert html_reports(tmp_path) == []
+    assert token not in combined
+    assert "parser excerpt" not in combined
+    assert "<script>alert(1)</script>" not in combined
+    assert gitlab.paths() == ["/api/v4/user"]
+    assert all(call["headers"] == {"PRIVATE-TOKEN": token} for call in gitlab.calls)
+    if payload_kind == "decode":
+        assert "invalid JSON response" in combined
+    else:
+        assert "expected an object response" in combined
+        assert "invalid JSON response" not in combined
+
+
+def test_cli_optional_nonterminal_decode_failure_allows_later_verified_details(
+    monkeypatch, tmp_path, capsys
+):
+    token = "dummy-optional-token-6003"
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    first_sha = sha("1")
+    second_sha = sha("2")
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, sha("3"), f"{today}T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        sha("3"),
+        [
+            make_commit(first_sha, message="Optional failure commit"),
+            make_commit(second_sha, message="Optional success commit"),
+        ],
+    )
+    detail = f"decoder {token} parser excerpt <script>alert(1)</script>"
+    gitlab.diffs[("1", first_sha)] = DecodeErrorResponse(detail)
+    gitlab.diffs[("1", second_sha)] = [
+        {
+            "old_path": "b.py",
+            "new_path": "b.py",
+            "diff": "+second-detail",
+            "new_file": False,
+        }
+    ]
+    write_config_file(tmp_path / "config.yaml", token)
+    install_real_config_cli(monkeypatch, tmp_path, clock, gitlab)
+
+    invoke_config_cli(monkeypatch, "--report")
+
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "Coverage status: complete" in combined
+    assert "GAP [" not in combined
+    assert "WARNING: Optional diff unavailable" in captured.err
+    assert token not in combined
+    assert "parser excerpt" not in combined
+    assert "<script>alert(1)</script>" not in combined
+    diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
+    assert diff_paths == [
+        "/api/v4/projects/1/repository/commits/" + first_sha + "/diff",
+        "/api/v4/projects/1/repository/commits/" + second_sha + "/diff",
+    ]
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> complete" in html_report
+    assert "GAP [" not in html_report
+    assert "Optional failure commit" in html_report
+    assert "Optional success commit" in html_report
+    assert "Optional diff unavailable for this commit." in html_report
+    assert "+second-detail" in html_report
+    assert "optional diffs unavailable" in html_report
+    assert token not in html_report
+    assert "parser excerpt" not in html_report
+    assert "<script>alert(1)</script>" not in html_report
+
+
+@pytest.mark.parametrize("with_sibling", [False, True])
+def test_e6_malformed_required_read_agrees_in_terminal_and_html_safely(
+    monkeypatch, tmp_path, capsys, with_sibling
+):
+    token = "dummy-e6-token-6004"
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    detail = f"decoder {token} parser excerpt <script>alert(1)</script>"
+    gitlab.add_project(1, "team/markup<b>repo</b>")
+    gitlab.events.append(
+        make_push_event(1, "main", A, sha("3"), f"{today}T09:00:00Z", event_id=1)
+    )
+    gitlab.range_sequences[("1", A, sha("3"))] = [DecodeErrorResponse(detail)]
+    if with_sibling:
+        surviving = make_commit(
+            sha("1"),
+            message="Verified E6 row",
+            web_url="https://gitlab.example/team/good/-/commit/" + sha("1"),
+        )
+        gitlab.add_project(2, "team/good")
+        gitlab.events.append(
+            make_push_event(2, "main", A, sha("1"), f"{today}T10:00:00Z", event_id=2)
+        )
+        gitlab.add_range(2, A, sha("1"), [surviving])
+    write_config_file(tmp_path / "config.yaml", token)
+    install_real_config_cli(monkeypatch, tmp_path, clock, gitlab)
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert _cli_exit_status(exc) == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    raw_scope = "GAP [push evidence] team/markup<b>repo</b>@main event 1"
+    assert "Coverage status: incomplete" in combined
+    assert raw_scope + ": unverified push range" in combined
+    assert token not in combined
+    assert "parser excerpt" not in combined
+    assert "<script>alert(1)</script>" not in combined
+    assert "alert(1)" not in combined
+    assert "No qualifying commits found within the verified scope." not in combined
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert (
+        "GAP [push evidence] team/markup&lt;b&gt;repo&lt;/b&gt;@main event 1: "
+        "unverified push range" in html_report
+    )
+    assert raw_scope not in html_report
+    assert token not in html_report
+    assert "parser excerpt" not in html_report
+    assert "<script>alert(1)</script>" not in html_report
+    assert "alert(1)" not in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+    if with_sibling:
+        assert sha("1")[:8] in combined
+        assert "Verified E6 row" in html_report
+    else:
+        assert "Verified E6 row" not in combined
+        assert "Verified E6 row" not in html_report
+
+
+# --- 004 regression coverage: T3/T4 terminal throttling through the CLI -----
+
+
+def _terminal_throttle():
+    return FakeResponse({"message": "too many requests"}, status_code=429, headers={})
+
+
+def _install_capturing_cli(monkeypatch, workdir, clock, gitlab, token):
+    from kuper.gitlab_transport import GitLabTransport as Transport
+
+    write_config_file(workdir / "config.yaml", token)
+    transports = []
+
+    def fake_transport(self, instance, token_value):
+        transport = Transport(
+            instance,
+            token_value,
+            http_client=gitlab,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+            wall_clock=clock.wall,
+        )
+        transports.append(transport)
+        return transport
+
+    monkeypatch.setattr(kuper_cli.KuperService, "create_transport", fake_transport)
+    monkeypatch.chdir(workdir)
+    return transports
+
+
+def _terminal_stage_setup(stage):
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    if stage == "profile":
+        gitlab.sequences["/api/v4/user"] = [_terminal_throttle()]
+    elif stage == "events_continuation":
+        gitlab.add_project(1, "team/repo")
+        event = make_push_event(
+            1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1
+        )
+        gitlab.sequences["/api/v4/events"] = [
+            FakeResponse([event], links={"next": {"url": "/api/v4/events?page=2"}}),
+            _terminal_throttle(),
+        ]
+    elif stage == "project_lookup":
+        gitlab.add_project(1, "team/repo")
+        gitlab.add_project(2, "team/other")
+        gitlab.events.append(
+            make_push_event(1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.events.append(
+            make_push_event(2, "main", A, sha("2"), f"{today}T10:00:00Z", event_id=2)
+        )
+        gitlab.overrides["/api/v4/projects/2"] = _terminal_throttle()
+    elif stage == "probe":
+        gitlab.add_project(1, "team/repo")
+        gitlab.events.append(
+            make_push_event(1, "main", A, sha("1"), f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.range_sequences[("1", A, A)] = [_terminal_throttle()]
+    elif stage == "range":
+        gitlab.add_project(1, "team/repo")
+        gitlab.events.append(
+            make_push_event(1, "main", A, B, f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.events.append(
+            make_push_event(
+                1, "main", "c" * 40, "d" * 40, f"{today}T10:00:00Z", event_id=2
+            )
+        )
+        gitlab.add_range(
+            1,
+            A,
+            B,
+            [
+                make_commit(
+                    sha("1"),
+                    message="Verified before terminal range",
+                    web_url="https://gitlab.example/team/repo/-/commit/" + sha("1"),
+                )
+            ],
+        )
+        gitlab.range_sequences[("1", "c" * 40, "d" * 40)] = [_terminal_throttle()]
+    else:
+        gitlab.add_project(1, "team/repo")
+        first_sha = sha("1")
+        second_sha = sha("2")
+        gitlab.events.append(
+            make_push_event(1, "main", A, sha("3"), f"{today}T09:00:00Z", event_id=1)
+        )
+        gitlab.add_range(
+            1,
+            A,
+            sha("3"),
+            [
+                make_commit(
+                    first_sha,
+                    message="Verified before terminal classification",
+                    web_url=("https://gitlab.example/team/repo/-/commit/" + first_sha),
+                ),
+                make_commit(
+                    second_sha,
+                    message="Rejected at terminal classification",
+                    web_url=("https://gitlab.example/team/repo/-/commit/" + second_sha),
+                ),
+            ],
+        )
+        gitlab.commit_mrs[("1", second_sha)] = _terminal_throttle()
+    return gitlab
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "profile",
+        "events_continuation",
+        "project_lookup",
+        "probe",
+        "range",
+        "classification",
+    ],
+)
+def test_cli_terminal_throttle_at_required_stage_stops_reads_and_waits(
+    monkeypatch, tmp_path, capsys, stage
+):
+    from kuper.gitlab_transport import GitLabTransportError
+
+    token = "dummy-terminal-token-6101"
+    gitlab = _terminal_stage_setup(stage)
+    transports = _install_capturing_cli(
+        monkeypatch, tmp_path, gitlab.clock, gitlab, token
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert _cli_exit_status(exc) == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    transport = transports[0]
+    assert transport.terminal_error is not None
+    assert "unusable retry delay" in transport.terminal_error
+    assert token not in combined
+    assert all(call["headers"] == {"PRIVATE-TOKEN": token} for call in gitlab.calls)
+    assert all(
+        call["url"].startswith("https://gitlab.example/") for call in gitlab.calls
+    )
+    assert not any(path.endswith("/diff") for path in gitlab.paths())
+    assert not any("/repository/compare" in path for path in gitlab.paths())
+
+    calls_at_terminal = len(gitlab.calls)
+    sleeps_at_terminal = list(gitlab.clock.sleeps)
+    with pytest.raises(GitLabTransportError):
+        transport.get_json("/api/v4/user")
+    assert len(gitlab.calls) == calls_at_terminal
+    assert gitlab.clock.sleeps == sleeps_at_terminal
+
+    if stage == "profile":
+        assert "Could not fetch user profile" in combined
+        assert "Fetching commits" not in combined
+        assert "Coverage status:" not in combined
+        assert "GAP [" not in combined
+        assert "Report generated:" not in combined
+        assert html_reports(tmp_path) == []
+        assert gitlab.paths() == ["/api/v4/user"]
+        return
+
+    assert "Coverage status: incomplete" in combined
+    assert "Report generated:" in combined
+    assert "No qualifying commits found within the verified scope." not in combined
+    trigger_line = {
+        "events_continuation": (
+            "GAP [activity] https://gitlab.example events: " "push activity unavailable"
+        ),
+        "project_lookup": ("GAP [project metadata] project 2: metadata unavailable"),
+        "probe": (
+            "GAP [push evidence] push range capability: " "push range API unavailable"
+        ),
+        "range": (
+            "GAP [push evidence] team/repo@main event 2: " "unverified push range"
+        ),
+        "classification": (
+            "GAP [commit classification] team/repo@main event 1: "
+            "commit classification unavailable"
+        ),
+    }[stage]
+    terminal_line = (
+        "GAP [request limit] https://gitlab.example: terminal throttling stop"
+    )
+    assert trigger_line in combined
+    assert terminal_line in combined
+    assert "unusable retry delay" in combined
+
+    paths = gitlab.paths()
+    if stage == "events_continuation":
+        assert len([path for path in paths if path == "/api/v4/events"]) == 2
+        assert not any(path.startswith("/api/v4/projects") for path in paths)
+    elif stage == "project_lookup":
+        assert not any(
+            path.startswith("/api/v4/projects/1/repository") for path in paths
+        )
+        assert not any(
+            path.startswith("/api/v4/projects/2/repository") for path in paths
+        )
+    elif stage == "probe":
+        assert not any("/repository/commits/" in path for path in paths)
+        assert not any("/merge_requests" in path for path in paths)
+    elif stage == "range":
+        assert not any(path.endswith("/diff") for path in paths)
+        assert "/api/v4/projects/1/merge_requests" not in paths
+        assert sha("1")[:8] in combined
+        assert (
+            "GAP [push evidence] team/repo@main event 1: push range unverifiable"
+            not in combined
+        )
+    else:
+        assert sha("1")[:8] in combined
+        assert "Verified before terminal classification" not in combined
+        assert "Rejected at terminal classification" not in combined
+
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert trigger_line in html_report
+    assert terminal_line in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+    assert token not in html_report
+    if stage == "range":
+        assert "Verified before terminal range" in html_report
+        assert "Optional diff unavailable for this commit." in html_report
+    elif stage == "classification":
+        assert "Verified before terminal classification" in html_report
+        assert "Rejected at terminal classification" not in html_report
+        assert "Optional diff unavailable for this commit." in html_report
+        assert sha("2")[:8] in combined
+        assert sha("2")[:8] in html_report
+
+
+def test_cli_new_run_resets_terminal_throttle_latch(monkeypatch, tmp_path, capsys):
+    token = "dummy-reset-token-6102"
+    first_clock = FakeClock()
+    first_gitlab = FakeGitLab(first_clock)
+    today = _today_text()
+    first_gitlab.add_project(1, "team/repo")
+    first_gitlab.events.append(
+        make_push_event(1, "main", A, B, f"{today}T09:00:00Z", event_id=1)
+    )
+    first_gitlab.range_sequences[("1", A, B)] = [_terminal_throttle()]
+    _install_capturing_cli(monkeypatch, tmp_path, first_clock, first_gitlab, token)
+    with pytest.raises(SystemExit) as first_exc:
+        invoke_config_cli(monkeypatch, "--report")
+    assert _cli_exit_status(first_exc) == 1
+    first_captured = capsys.readouterr()
+    first_combined = _cli_output(first_captured, first_exc)
+    assert "Coverage status: incomplete" in first_combined
+    assert "terminal throttling stop" in first_combined
+    for report in html_reports(tmp_path):
+        report.unlink()
+
+    second_clock = FakeClock()
+    second_gitlab = FakeGitLab(second_clock)
+    second_gitlab.add_project(1, "team/repo")
+    second_gitlab.events.append(
+        make_push_event(1, "main", A, B, f"{today}T09:00:00Z", event_id=1)
+    )
+    second_gitlab.add_range(
+        1,
+        A,
+        B,
+        [
+            make_commit(
+                sha("1"),
+                message="Fresh run after terminal stop",
+                web_url="https://gitlab.example/team/repo/-/commit/" + sha("1"),
+            )
+        ],
+    )
+    second_transports = _install_capturing_cli(
+        monkeypatch, tmp_path, second_clock, second_gitlab, token
+    )
+    invoke_config_cli(monkeypatch, "--report")
+    second_captured = capsys.readouterr()
+    second_combined = second_captured.out + second_captured.err
+    assert "Coverage status: complete" in second_combined
+    assert "GAP [" not in second_combined
+    assert "Report generated:" in second_combined
+    assert second_transports[0].terminal_error is None
+    assert any(
+        path == "/api/v4/projects/1/repository/commits"
+        for path in second_gitlab.paths()
+    )
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Fresh run after terminal stop" in html_report
+    assert token not in second_combined
+    assert token not in html_report
+    assert all(sleep > 0 for sleep in second_clock.sleeps)
+
+
+# --- 004 convergence T030: malformed-field CLI output omits untrusted iid ---
+
+
+def test_malformed_mr_field_cli_output_omits_untrusted_iid(
+    monkeypatch, tmp_path, capsys
+):
+    token = "dummy-t030-token-6201"
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    untrusted_iid = f"iid-{token} <script>alert(1)</script>"
+    commit_sha = sha("1")
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, commit_sha, f"{today}T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, commit_sha, [make_commit(commit_sha)])
+    gitlab.commit_mrs[("1", commit_sha)] = [
+        {
+            "iid": untrusted_iid,
+            "source_branch": "feature/x",
+            "target_branch": "main",
+            "merge_commit_sha": "not-a-sha",
+            "squash_commit_sha": None,
+        }
+    ]
+    _install_capturing_cli(monkeypatch, tmp_path, clock, gitlab, token)
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert _cli_exit_status(exc) == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    assert "Coverage status: incomplete" in combined
+    assert (
+        "GAP [commit classification] team/repo@main event 1: "
+        "malformed classification response" in combined
+    )
+    assert "merge_commit_sha" in combined
+    assert untrusted_iid not in combined
+    assert "iid-" not in combined
+    assert token not in combined
+    assert "alert(1)" not in combined
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert "malformed classification response" in html_report
+    assert "merge_commit_sha" in html_report
+    assert untrusted_iid not in html_report
+    assert "iid-" not in html_report
+    assert token not in html_report
+    assert "alert(1)" not in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+
+
+# --- 004 convergence T034: overflowing Activity timestamp CLI output --------
+
+
+def test_overflowing_activity_timestamp_cli_reports_incomplete_without_traceback(
+    monkeypatch, tmp_path, capsys
+):
+    token = "dummy-t034-token-7301"
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    today = _today_text()
+    commit_sha = sha("1")
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "main",
+            A,
+            commit_sha,
+            "0001-01-01T00:00:00+14:00",
+            event_id=6,
+        )
+    )
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "main",
+            A,
+            commit_sha,
+            f"{today}T09:00:00Z",
+            event_id=7,
+        )
+    )
+    gitlab.add_range(1, A, commit_sha, [make_commit(commit_sha)])
+    _install_capturing_cli(monkeypatch, tmp_path, clock, gitlab, token)
+
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+
+    assert _cli_exit_status(exc) == 1
+    captured = capsys.readouterr()
+    combined = _cli_output(captured, exc)
+    assert "Coverage status: incomplete" in combined
+    assert "GAP [discovery] project 1 event 6: missing event timestamp" in combined
+    assert "Traceback" not in combined
+    assert "OverflowError" not in combined
+    assert commit_sha[:8] in combined
+    assert token not in combined
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert "missing event timestamp" in html_report
+    assert "Traceback" not in html_report
+    assert "OverflowError" not in html_report
+    assert commit_sha[:8] in html_report
+    assert token not in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report

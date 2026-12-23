@@ -10,6 +10,7 @@ import collections
 import datetime
 import email.utils
 import math
+import re
 import time
 import urllib.parse
 
@@ -19,6 +20,13 @@ import requests.adapters
 RATE_LIMIT_REQUESTS = 3
 RATE_LIMIT_WINDOW_SECONDS = 1.0
 DEFAULT_TIMEOUT_SECONDS = 20
+MAX_PAGE_POSITION = 2_147_483_647
+
+KIND_HTTP = "http"
+KIND_INVALID_JSON = "invalid_json"
+KIND_WRONG_SHAPE = "wrong_shape"
+KIND_CONTINUATION = "continuation"
+KIND_TERMINAL = "terminal"
 
 _REDACTION_MARKERS = (
     "***",
@@ -82,6 +90,14 @@ def redact_secret_value(text, secret):
 class GitLabTransportError(RuntimeError):
     """Raised when a governed GitLab read cannot complete safely."""
 
+    def __init__(self, message, kind=KIND_HTTP):
+        super().__init__(message)
+        self.kind = kind
+
+
+class GitLabReadFailure(GitLabTransportError):
+    """Typed nonterminal read failure with a safe user-facing diagnostic."""
+
 
 class RollingRateGate:
     """Allow at most ``limit`` request starts in any rolling ``window``."""
@@ -138,6 +154,7 @@ class GitLabTransport:
         self._timeout = timeout
         self._max_retry_delay = max_retry_delay
         self._terminal_error = None
+        self._terminal_reason = None
         self._gate = gate or RollingRateGate(
             clock, sleeper, RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SECONDS
         )
@@ -148,9 +165,20 @@ class GitLabTransport:
         """Return the latched terminal-stop message, or None while healthy."""
         return self._terminal_error
 
-    def _stop_terminal(self, message):
-        self._terminal_error = message
-        raise GitLabTransportError(message)
+    @property
+    def terminal_reason(self):
+        """Return the safe cause of the latched terminal stop, if any."""
+        return self._terminal_reason
+
+    def _stop_terminal(self, message, reason):
+        if self._terminal_error is None:
+            self._terminal_error = message
+            self._terminal_reason = reason
+        raise GitLabTransportError(self._terminal_error, kind=KIND_TERMINAL)
+
+    def _raise_if_terminal(self):
+        if self._terminal_error is not None:
+            raise GitLabTransportError(self._terminal_error, kind=KIND_TERMINAL)
 
     @staticmethod
     def _new_session():
@@ -183,11 +211,21 @@ class GitLabTransport:
         parsed = urllib.parse.urlsplit(url)
         origin = (parsed.scheme.lower(), parsed.netloc.lower())
         if origin != self.origin:
-            raise GitLabTransportError(
+            raise GitLabReadFailure(
                 f"Could not fetch {context}: refused off-origin URL "
-                f"'{parsed.scheme}://{parsed.netloc}'"
+                f"'{parsed.scheme}://{parsed.netloc}'",
+                kind=KIND_CONTINUATION,
             )
         return url
+
+    @staticmethod
+    def _retry_after_header(headers):
+        if not headers:
+            return None
+        for key, value in headers.items():
+            if str(key).strip().lower() == "retry-after":
+                return value
+        return None
 
     def _parse_retry_after(self, value):
         """Return a usable delay in seconds, or None when it cannot be honored."""
@@ -201,23 +239,27 @@ class GitLabTransport:
         except ValueError:
             try:
                 moment = email.utils.parsedate_to_datetime(text)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, IndexError, OverflowError):
                 return None
             if moment is None:
                 return None
             if moment.tzinfo is None:
                 moment = moment.replace(tzinfo=datetime.timezone.utc)
-            seconds = moment.timestamp() - self._wall_clock()
+            try:
+                seconds = moment.timestamp() - self._wall_clock()
+            except (OverflowError, OSError, ValueError):
+                return None
+            if math.isnan(seconds) or math.isinf(seconds):
+                return None
             if seconds < 0:
                 return 0.0
             return seconds
-        if seconds < 0 or math.isnan(seconds) or seconds == float("inf"):
+        if math.isnan(seconds) or math.isinf(seconds) or seconds < 0:
             return None
         return seconds
 
     def _request(self, url, params, timeout, context):
-        if self._terminal_error is not None:
-            raise GitLabTransportError(self._terminal_error)
+        self._raise_if_terminal()
         target = self._validate_origin(self._resolve(url), context)
         retried = False
         while True:
@@ -232,37 +274,44 @@ class GitLabTransport:
                 )
             except requests.exceptions.RequestException as error:
                 raise GitLabTransportError(
-                    f"Could not fetch {context}: {self._sanitize(error)}"
+                    f"Could not fetch {context}: {self._sanitize(error)}",
+                    kind=KIND_HTTP,
                 ) from error
             status = getattr(response, "status_code", 200)
             if 300 <= status < 400:
-                raise GitLabTransportError(
+                raise GitLabReadFailure(
                     f"Could not fetch {context}: unexpected HTTP {status} "
-                    "redirect; refusing to follow"
+                    "redirect; refusing to follow",
+                    kind=KIND_CONTINUATION,
                 )
             if status == 429:
                 if retried:
                     self._stop_terminal(
-                        f"Could not fetch {context}: throttled again after one retry"
+                        f"Could not fetch {context}: repeated throttle "
+                        "(throttled again after one retry)",
+                        "repeated throttle",
                     )
                 headers = getattr(response, "headers", None) or {}
-                delay = self._parse_retry_after(headers.get("Retry-After"))
+                delay = self._parse_retry_after(self._retry_after_header(headers))
                 if delay is None:
                     self._stop_terminal(
-                        f"Could not fetch {context}: throttled without a usable "
-                        "retry delay"
+                        f"Could not fetch {context}: unusable retry delay",
+                        "unusable retry delay",
                     )
                 if delay > self._max_retry_delay:
                     self._stop_terminal(
-                        f"Could not fetch {context}: cannot honor retry delay of "
-                        f"{delay:.0f}s"
+                        f"Could not fetch {context}: retry delay exceeds cap "
+                        "(cannot honor retry delay)",
+                        "retry delay exceeds cap",
                     )
                 if delay > 0:
                     self._sleeper(delay)
                 retried = True
                 continue
             if status >= 400:
-                raise GitLabTransportError(f"Could not fetch {context}: HTTP {status}")
+                raise GitLabTransportError(
+                    f"Could not fetch {context}: HTTP {status}", kind=KIND_HTTP
+                )
             return response
 
     @staticmethod
@@ -270,38 +319,468 @@ class GitLabTransport:
         try:
             return response.json()
         except (ValueError, TypeError) as error:
-            raise GitLabTransportError(
-                f"Could not parse {context} response: {error}"
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: invalid JSON response",
+                kind=KIND_INVALID_JSON,
             ) from error
 
+    @staticmethod
+    def _params_to_pairs(params):
+        pairs = []
+        if not params:
+            return pairs
+        items = params.items() if isinstance(params, dict) else params
+        for key, value in items:
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    pairs.append((str(key), str(item)))
+            else:
+                pairs.append((str(key), str(value)))
+        return pairs
+
+    @staticmethod
+    def _canonical_netloc(scheme, netloc):
+        value = netloc.lower()
+        if scheme == "http" and value.endswith(":80"):
+            return value[:-3]
+        if scheme == "https" and value.endswith(":443"):
+            return value[:-4]
+        return value
+
+    @classmethod
+    def _canonical_target(cls, url, params=None):
+        parsed = urllib.parse.urlsplit(url)
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        pairs.extend(cls._params_to_pairs(params))
+        if not any(key == "page" for key, _ in pairs):
+            pairs.append(("page", "1"))
+        scheme = parsed.scheme.lower()
+        netloc = cls._canonical_netloc(scheme, parsed.netloc)
+        query = urllib.parse.urlencode(sorted(pairs))
+        return (scheme, netloc, parsed.path or "/", query)
+
+    @staticmethod
+    def _resolve_next(current_url, next_link, context):
+        if not isinstance(next_link, str) or not next_link.strip():
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link is malformed",
+                kind=KIND_CONTINUATION,
+            )
+        try:
+            resolved = urllib.parse.urljoin(current_url, next_link.strip())
+            parsed = urllib.parse.urlsplit(resolved)
+        except ValueError as error:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link is malformed",
+                kind=KIND_CONTINUATION,
+            ) from error
+        return resolved, parsed
+
+    @staticmethod
+    def _link_malformed(context):
+        return GitLabReadFailure(
+            f"Could not fetch {context}: pagination links are malformed",
+            kind=KIND_CONTINUATION,
+        )
+
+    @staticmethod
+    def _split_link_parameters(text, context):
+        parts = []
+        start = 0
+        in_quotes = False
+        escaped = False
+        for index, char in enumerate(text):
+            if escaped:
+                escaped = False
+                continue
+            if in_quotes and char == "\\":
+                escaped = True
+                continue
+            if char == '"':
+                in_quotes = not in_quotes
+                continue
+            if in_quotes:
+                continue
+            if char == ";":
+                parts.append(text[start:index])
+                start = index + 1
+        if in_quotes:
+            raise GitLabTransport._link_malformed(context)
+        parts.append(text[start:])
+        return parts
+
+    @staticmethod
+    def _parse_link_header(raw_link, context):
+        entries = []
+        start = 0
+        in_quotes = False
+        escaped = False
+        in_angle = False
+        for index, char in enumerate(raw_link):
+            if escaped:
+                escaped = False
+                continue
+            if in_quotes and char == "\\":
+                escaped = True
+                continue
+            if char == '"':
+                in_quotes = not in_quotes
+                continue
+            if in_quotes:
+                continue
+            if char == "<":
+                in_angle = True
+            elif char == ">":
+                in_angle = False
+            elif char == "," and not in_angle:
+                entries.append(raw_link[start:index])
+                start = index + 1
+        if in_quotes or in_angle:
+            raise GitLabTransport._link_malformed(context)
+        entries.append(raw_link[start:])
+        parsed = []
+        for entry in entries:
+            entry = entry.strip()
+            if not entry:
+                continue
+            if not entry.startswith("<"):
+                raise GitLabTransport._link_malformed(context)
+            closing = entry.find(">")
+            if closing == -1:
+                raise GitLabTransport._link_malformed(context)
+            info = {"url": entry[1:closing].strip()}
+            rest = entry[closing + 1 :].strip()
+            if rest:
+                if not rest.startswith(";"):
+                    raise GitLabTransport._link_malformed(context)
+                for parameter in GitLabTransport._split_link_parameters(
+                    rest[1:], context
+                ):
+                    parameter = parameter.strip()
+                    if not parameter:
+                        continue
+                    if "=" not in parameter:
+                        raise GitLabTransport._link_malformed(context)
+                    key, value = parameter.split("=", 1)
+                    key = key.strip().lower()
+                    if not key or key in info:
+                        raise GitLabTransport._link_malformed(context)
+                    value = value.strip()
+                    if value.startswith('"'):
+                        if len(value) < 2 or not value.endswith('"'):
+                            raise GitLabTransport._link_malformed(context)
+                        value = re.sub(r"\\(.)", r"\1", value[1:-1])
+                    info[key] = value
+            parsed.append(info)
+        return parsed
+
+    @staticmethod
+    def _raw_next_link(response, context):
+        headers = getattr(response, "headers", None)
+        raw_link = None
+        if isinstance(headers, dict):
+            raw_link = headers.get("Link")
+            if raw_link is None:
+                raw_link = headers.get("link")
+        elif headers is not None and hasattr(headers, "get"):
+            raw_link = headers.get("Link")
+            if raw_link is None:
+                raw_link = headers.get("link")
+        if not isinstance(raw_link, str) or not raw_link.strip():
+            return False, None
+        parsed_links = GitLabTransport._parse_link_header(raw_link, context)
+        candidates = []
+        for entry in parsed_links:
+            if not isinstance(entry, dict):
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination links are malformed",
+                    kind=KIND_CONTINUATION,
+                )
+            relation = entry.get("rel")
+            if isinstance(relation, str) and "next" in relation.lower().split():
+                candidates.append(entry)
+        if len(candidates) > 1:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link is ambiguous",
+                kind=KIND_CONTINUATION,
+            )
+        if not candidates:
+            return True, None
+        next_link = candidates[0].get("url")
+        if not isinstance(next_link, str) or not next_link.strip():
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link is malformed",
+                kind=KIND_CONTINUATION,
+            )
+        return True, candidates[0]
+
+    @staticmethod
+    def _validate_anchor(anchor, current_url, context):
+        if not isinstance(anchor, str) or not anchor.strip():
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link has an "
+                "invalid anchor context",
+                kind=KIND_CONTINUATION,
+            )
+        try:
+            resolved = urllib.parse.urlsplit(
+                urllib.parse.urljoin(current_url, anchor.strip())
+            )
+            current = urllib.parse.urlsplit(current_url)
+        except ValueError as error:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link anchor is "
+                "malformed",
+                kind=KIND_CONTINUATION,
+            ) from error
+
+        def normalize_query(query):
+            def normalize_escape(match):
+                value = int(match.group(1), 16)
+                character = chr(value)
+                if (
+                    character
+                    in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+                ):
+                    return character
+                return "%" + match.group(1).upper()
+
+            return re.sub(r"%([0-9A-Fa-f]{2})", normalize_escape, query)
+
+        def signature(parts):
+            scheme = parts.scheme.lower()
+            return (
+                scheme,
+                GitLabTransport._canonical_netloc(scheme, parts.netloc),
+                parts.path or "/",
+                normalize_query(parts.query),
+                parts.fragment,
+            )
+
+        if signature(resolved) != signature(current):
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link anchor does "
+                "not match the request context",
+                kind=KIND_CONTINUATION,
+            )
+
+    @staticmethod
+    def _next_link_info(links, context):
+        candidates = []
+        for relation, info in links.items():
+            tokens = set()
+            if isinstance(relation, str):
+                tokens.update(token.lower() for token in relation.split())
+            if isinstance(info, dict):
+                inner_relation = info.get("rel")
+                if isinstance(inner_relation, str):
+                    tokens.update(token.lower() for token in inner_relation.split())
+            if "next" in tokens:
+                candidates.append(info)
+        if not candidates:
+            return None
+        if len(candidates) > 1:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link is malformed",
+                kind=KIND_CONTINUATION,
+            )
+        next_info = candidates[0]
+        if not isinstance(next_info, dict):
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link is malformed",
+                kind=KIND_CONTINUATION,
+            )
+        return next_info
+
+    @staticmethod
+    def _validate_page_position(value, context):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9]+", value) is None:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link has an "
+                "invalid page position",
+                kind=KIND_CONTINUATION,
+            )
+        normalized = value.lstrip("0")
+        if not normalized:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link has an "
+                "invalid page position",
+                kind=KIND_CONTINUATION,
+            )
+        maximum = str(MAX_PAGE_POSITION)
+        if len(normalized) > len(maximum) or (
+            len(normalized) == len(maximum) and normalized > maximum
+        ):
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination next link has an "
+                "unsafe page position",
+                kind=KIND_CONTINUATION,
+            )
+        return value
+
     def get_json(self, url, params=None, timeout=None, context="GitLab data"):
+        self._raise_if_terminal()
         response = self._request(url, params, timeout, context)
-        return self._decode_json(response, context)
+        data = self._decode_json(response, context)
+        if not isinstance(data, dict):
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: expected an object response",
+                kind=KIND_WRONG_SHAPE,
+            )
+        return data
 
     def get_paginated(self, url, params=None, timeout=None, context="GitLab data"):
         """Follow same-origin next links explicitly, detecting cycles."""
+        self._raise_if_terminal()
         items = []
         seen = set()
-        current_url = self._resolve(url)
+        current_url = self._validate_origin(self._resolve(url), context)
+        original_parsed = urllib.parse.urlsplit(current_url)
+        original_path = original_parsed.path
+        original_pairs = [
+            pair for pair in self._params_to_pairs(params) if pair[0] != "page"
+        ]
+        original_filter_map = dict(original_pairs)
+        initial_page_pairs = [
+            pair
+            for pair in (
+                urllib.parse.parse_qsl(original_parsed.query, keep_blank_values=True)
+                + self._params_to_pairs(params)
+            )
+            if pair[0] == "page"
+        ]
+        if len(initial_page_pairs) > 1:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination page position is duplicated",
+                kind=KIND_CONTINUATION,
+            )
+        current_page = (
+            int(self._validate_page_position(initial_page_pairs[0][1], context))
+            if initial_page_pairs
+            else 1
+        )
         current_params = params
         while current_url:
-            if current_url in seen:
-                raise GitLabTransportError(
-                    f"Could not fetch {context}: pagination loop detected"
+            self._raise_if_terminal()
+            canonical = self._canonical_target(current_url, current_params)
+            if canonical in seen:
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination loop detected",
+                    kind=KIND_CONTINUATION,
                 )
-            seen.add(current_url)
+            seen.add(canonical)
             response = self._request(current_url, current_params, timeout, context)
             page = self._decode_json(response, context)
             if not isinstance(page, list):
-                raise GitLabTransportError(
-                    f"Could not fetch {context}: expected a list response"
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: expected a list response",
+                    kind=KIND_WRONG_SHAPE,
                 )
             items.extend(page)
-            links = getattr(response, "links", None) or {}
-            next_link = (links.get("next") or {}).get("url")
-            if next_link:
-                current_url = self._validate_origin(self._resolve(next_link), context)
+            has_raw_link, next_info = self._raw_next_link(response, context)
+            if has_raw_link:
+                if next_info is None:
+                    break
             else:
-                current_url = None
+                raw_links = getattr(response, "links", None)
+                if not raw_links:
+                    links = {}
+                elif isinstance(raw_links, dict):
+                    links = raw_links
+                else:
+                    raise GitLabReadFailure(
+                        f"Could not fetch {context}: pagination links are malformed",
+                        kind=KIND_CONTINUATION,
+                    )
+                next_info = self._next_link_info(links, context)
+                if next_info is None:
+                    break
+            if "anchor" in next_info:
+                effective_url = (
+                    requests.Request("GET", current_url, params=current_params)
+                    .prepare()
+                    .url
+                )
+                self._validate_anchor(next_info.get("anchor"), effective_url, context)
+            next_link = next_info.get("url")
+            if not isinstance(next_link, str) or not next_link.strip():
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination next link is malformed",
+                    kind=KIND_CONTINUATION,
+                )
+            _, parsed = self._resolve_next(current_url, next_link, context)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc.lower()
+            if (scheme, netloc) != self.origin:
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: refused off-origin URL "
+                    f"'{parsed.scheme}://{parsed.netloc}'",
+                    kind=KIND_CONTINUATION,
+                )
+            if parsed.path != original_path:
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination next link changed "
+                    "the request route",
+                    kind=KIND_CONTINUATION,
+                )
+            try:
+                next_pairs = urllib.parse.parse_qsl(
+                    parsed.query, keep_blank_values=True
+                )
+            except ValueError as error:
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination next link is " "malformed",
+                    kind=KIND_CONTINUATION,
+                ) from error
+            keys = [key for key, _ in next_pairs]
+            if len(keys) != len(set(keys)):
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination next link contains "
+                    "duplicate query parameters",
+                    kind=KIND_CONTINUATION,
+                )
+            merged_filters = dict(original_pairs)
+            position_pairs = []
+            next_page = None
+            for key, value in next_pairs:
+                if key == "page":
+                    validated = self._validate_page_position(value, context)
+                    candidate = int(validated)
+                    if candidate <= current_page:
+                        raise GitLabReadFailure(
+                            f"Could not fetch {context}: pagination loop or "
+                            "next link does not advance the page position",
+                            kind=KIND_CONTINUATION,
+                        )
+                    next_page = candidate
+                    position_pairs.append((key, validated))
+                elif key in original_filter_map:
+                    if str(value) != str(original_filter_map[key]):
+                        raise GitLabReadFailure(
+                            f"Could not fetch {context}: pagination next link "
+                            "changed filter bounds",
+                            kind=KIND_CONTINUATION,
+                        )
+                    merged_filters[key] = value
+                else:
+                    raise GitLabReadFailure(
+                        f"Could not fetch {context}: pagination next link "
+                        "added an unexpected filter",
+                        kind=KIND_CONTINUATION,
+                    )
+            if next_page is None:
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: pagination next link has no "
+                    "page position",
+                    kind=KIND_CONTINUATION,
+                )
+            query_pairs = list(merged_filters.items()) + position_pairs
+            query = urllib.parse.urlencode(query_pairs)
+            current_url = urllib.parse.urlunsplit(
+                (parsed.scheme, parsed.netloc, parsed.path, query, "")
+            )
+            current_page = next_page
             current_params = None
         return items
