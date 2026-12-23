@@ -1,0 +1,500 @@
+"""Command-line interface for KUPer."""
+
+import argparse
+import contextlib
+import datetime
+import re
+import sys
+import traceback
+from pathlib import Path
+
+from .gitlab_activity import (
+    RUNNER,
+    STATUS_INCOMPLETE,
+    KuperAPIError,
+    KuperOutput,
+    KuperReportError,
+    KuperService,
+    is_redactable_secret,
+    redact_secret_text,
+)
+from .gitlab_transport import GitLabTransportError, redaction_marker
+
+MAX_LOOKBACK_DAYS = 32
+
+
+class PeriodError(ValueError):
+    """Raised when the requested reporting period is invalid."""
+
+
+def _coerce_date(value):
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.datetime.strptime(value.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise PeriodError("date must be YYYY-MM-DD")
+    raise PeriodError("date must be YYYY-MM-DD")
+
+
+class ReportPeriod:
+    """Half-open UTC reporting interval with an optional run-start cutoff."""
+
+    def __init__(self, start_date, end_date, cutoff):
+        self.start_date = start_date
+        self.end_date = end_date
+        self.start_at = datetime.datetime(
+            start_date.year,
+            start_date.month,
+            start_date.day,
+            tzinfo=datetime.timezone.utc,
+        )
+        if end_date is not None:
+            day_after = end_date + datetime.timedelta(days=1)
+            self.end_at = datetime.datetime(
+                day_after.year,
+                day_after.month,
+                day_after.day,
+                tzinfo=datetime.timezone.utc,
+            )
+            self.cutoff = self.end_at
+        else:
+            self.end_at = None
+            self.cutoff = cutoff
+
+    def contains(self, moment):
+        if moment < self.start_at:
+            return False
+        if self.end_at is not None:
+            return moment < self.end_at
+        return moment <= self.cutoff
+
+    @property
+    def end_label(self):
+        if self.end_date is not None:
+            return self.end_date.isoformat()
+        return self.cutoff.astimezone(datetime.timezone.utc).date().isoformat()
+
+
+def build_report_period(start_value, end_value=None, now=None):
+    """Validate dates and return a ReportPeriod.
+
+    Rejects invalid or reversed ranges and start dates older than 32 UTC
+    calendar days before the run date before any GitLab request is made.
+    """
+    start_date = _coerce_date(start_value)
+    end_date = _coerce_date(end_value) if end_value is not None else None
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    now_utc = now.astimezone(datetime.timezone.utc)
+    if end_date is not None and end_date < start_date:
+        raise PeriodError("end-date must be on or after start-date")
+    limit = now_utc.date() - datetime.timedelta(days=MAX_LOOKBACK_DAYS)
+    if start_date < limit:
+        raise PeriodError(
+            f"start-date must be on or after {limit.isoformat()} "
+            f"(32 UTC calendar day limit)"
+        )
+    return ReportPeriod(
+        start_date,
+        end_date,
+        cutoff=None if end_date is not None else now_utc,
+    )
+
+
+def utc_generation_date(now=None):
+    """Return the UTC calendar date of report generation."""
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    return now.astimezone(datetime.timezone.utc).date().isoformat()
+
+
+def safe_filename_component(value):
+    """Return a filesystem-safe username component."""
+    sanitized = re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("._-")
+    return sanitized or "user"
+
+
+def _scope_summary(result):
+    scope = result.get("scope", {}) or {}
+    parts = [f"instance {scope.get('instance', 'unknown')}"]
+    parts.append(f"account {scope.get('account', 'unknown')}")
+    authors = scope.get("authors")
+    if not authors:
+        authors = [scope.get("account")] + list(scope.get("aliases") or [])
+        authors = [author for author in authors if author]
+    if authors:
+        parts.append("authors " + ", ".join(authors))
+    excludes = scope.get("excludes") or []
+    if excludes:
+        parts.append("excludes " + ", ".join(excludes))
+    projects = scope.get("projects") or []
+    if projects:
+        parts.append("projects " + ", ".join(projects))
+    pairs = scope.get("pairs") or []
+    if pairs:
+        parts.append("branches " + ", ".join(pairs))
+    return "; ".join(parts)
+
+
+def _period_summary(period_info, period, end_label):
+    start = period_info.get("start", period.start_date.isoformat())
+    if period_info.get("end_at"):
+        return f"{start} to {period_info.get('end', end_label)} (UTC)"
+    cutoff = period_info.get("cutoff")
+    if cutoff:
+        try:
+            moment = datetime.datetime.fromisoformat(str(cutoff).replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=datetime.timezone.utc)
+            moment = moment.astimezone(datetime.timezone.utc)
+            if moment.microsecond:
+                cutoff_label = moment.strftime("%Y-%m-%d %H:%M:%S.%f")
+            else:
+                cutoff_label = moment.strftime("%Y-%m-%d %H:%M:%S")
+            return f"{start} 00:00 to {cutoff_label} UTC (run-start cutoff)"
+        except ValueError:
+            pass
+    return f"{start} to {end_label} (UTC)"
+
+
+def _gap_lines(gaps):
+    lines = []
+    for gap in gaps or []:
+        lines.append(
+            f"GAP [{gap.get('stage', 'unknown')}] {gap.get('scope', 'unknown')}: "
+            f"{gap.get('reason', 'unknown')} - {gap.get('description', '')}"
+        )
+    return lines
+
+
+def _detail_summary(detail):
+    return {
+        "not_requested": "optional diffs not requested",
+        "available": "optional diffs available",
+        "unavailable": "optional diffs unavailable",
+    }.get(detail, str(detail))
+
+
+_INCOMPLETE_FOOTER = (
+    "Report incomplete: required coverage could not be verified; "
+    "results above are not a complete report."
+)
+_SAFE_INCOMPLETE_FOOTERS = (
+    "Verification failed: required evidence is missing; output above is partial.",
+    "Checks failed: required evidence is missing; output is partial.",
+    "STATUS-ALERT: output above is partial.",
+)
+
+
+def _display_status(status, secret):
+    text = str(status)
+    if (
+        not isinstance(secret, str)
+        or not is_redactable_secret(secret)
+        or secret not in text
+    ):
+        return text
+    candidates = {
+        STATUS_INCOMPLETE: (
+            "NOT VERIFIED",
+            "GAPS PRESENT",
+            "REQUIRES REVIEW",
+            "STATUS-ALERT",
+        ),
+        "complete": (
+            "VERIFIED",
+            "ALL CHECKS PRESENT",
+            "NO GAPS REPORTED",
+            "STATUS-OK",
+        ),
+    }.get(text, ("STATUS-LABEL", "STATUS-ALERT", "STATUS-OK"))
+    for candidate in candidates:
+        if secret not in candidate:
+            return candidate
+    return None
+
+
+def _incomplete_footer(secret):
+    if (
+        not isinstance(secret, str)
+        or not is_redactable_secret(secret)
+        or secret not in _INCOMPLETE_FOOTER
+    ):
+        return _INCOMPLETE_FOOTER
+    for candidate in _SAFE_INCOMPLETE_FOOTERS:
+        if secret not in candidate:
+            return candidate
+    return None
+
+
+def _trailing_secret_prefix(text, secret):
+    max_length = min(len(secret) - 1, len(text))
+    for length in range(max_length, 0, -1):
+        if secret.startswith(text[-length:]):
+            return text[-length:]
+    return ""
+
+
+class _StreamRedactionState:
+    """Coordinate credential redaction across adjacent stream writes."""
+
+    def __init__(self, secret):
+        self._secret = secret
+        self._tails = {}
+
+    def _record(self, stream, text):
+        if not text:
+            return
+        stream.write(text)
+        previous = self._tails.get(stream, "")
+        self._tails[stream] = _trailing_secret_prefix(previous + text, self._secret)
+
+    def _crossing_consume(self, text):
+        for tail in self._tails.values():
+            if not tail:
+                continue
+            combined = tail + text
+            start = combined.find(self._secret)
+            while start != -1:
+                end = start + len(self._secret)
+                if start < len(tail) < end:
+                    return end - len(tail)
+                start = combined.find(self._secret, start + 1)
+        return 0
+
+    def write(self, stream, text):
+        if not isinstance(text, str):
+            return stream.write(text)
+        if not text:
+            return 0
+        remaining = text
+        while remaining:
+            consume = self._crossing_consume(remaining)
+            if not consume:
+                break
+            self._record(stream, redaction_marker(self._secret))
+            remaining = remaining[consume:]
+        if remaining:
+            self._record(stream, redact_secret_text(remaining, self._secret))
+        return len(text)
+
+    def finalize(self):
+        self._tails.clear()
+
+
+class _RedactingTextStream:
+    """Forward text writes while replacing the configured credential."""
+
+    def __init__(self, stream, secret, state=None):
+        self._stream = stream
+        self._secret = secret
+        self._state = state or _StreamRedactionState(secret)
+
+    def write(self, text):
+        if (
+            isinstance(text, str)
+            and isinstance(self._secret, str)
+            and is_redactable_secret(self._secret)
+        ):
+            return self._state.write(self._stream, text)
+        return self._stream.write(text)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        return self._stream.flush()
+
+    def close(self):
+        self._state.finalize()
+        close = getattr(self._stream, "close", None)
+        if callable(close):
+            return close()
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def _redacted_streams(secret):
+    if not is_redactable_secret(secret):
+        yield
+        return
+    original_out = sys.stdout
+    original_err = sys.stderr
+    state = _StreamRedactionState(secret)
+    sys.stdout = _RedactingTextStream(original_out, secret, state)
+    sys.stderr = _RedactingTextStream(original_err, secret, state)
+    try:
+        yield
+    finally:
+        state.finalize()
+        sys.stdout = original_out
+        sys.stderr = original_err
+        with contextlib.suppress(Exception):
+            original_out.flush()
+            original_err.flush()
+
+
+def main():
+    """Run the KUPer CLI workflow."""
+    service = KuperService()
+    output = KuperOutput()
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--instance", required=True)
+    parser.add_argument("--start-date", "-s", required=True)
+    parser.add_argument("--end-date", "-e")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--report", action="store_true")
+    args = parser.parse_args()
+
+    try:
+        period = build_report_period(args.start_date, args.end_date)
+    except PeriodError as error:
+        sys.exit(f"Error: {error}")
+
+    config = service.get_config(args.config) if args.config else service.get_config()
+    token = config["token"]
+    with _redacted_streams(token):
+        print(RUNNER)
+        try:
+            _run(args, service, output, period, config)
+        except SystemExit as error:
+            if error.code is None or isinstance(error.code, int):
+                raise
+            raise SystemExit(redact_secret_text(error.code, token)) from None
+        except Exception:  # pragma: no cover - exercised by subprocess test
+            sys.stderr.write(redact_secret_text(traceback.format_exc(), token))
+            sys.exit(1)
+
+
+def _run(args, service, output, period, config):
+    token = config["token"]
+    excludes = config.get("excludes", [])
+    aliases = config.get("author_emails", [])
+    instance = args.instance.rstrip("/")
+
+    transport = service.create_transport(instance, token)
+    user = service.get_current_user(instance, token, transport=transport)
+    if not user:
+        sys.exit("Error: Could not fetch user profile")
+    if not isinstance(user, dict) or not all(
+        isinstance(user.get(field), str) and user[field].strip()
+        for field in ("email", "username")
+    ):
+        sys.exit("Error: GitLab user profile is missing a valid email and username")
+
+    end_label = period.end_label
+    print(
+        f"Fetching commits for {user['email']} from "
+        f"{period.start_date.isoformat()} to {end_label}..."
+    )
+    try:
+        result = service.get_gitlab_commits(
+            instance,
+            token,
+            period.start_date,
+            user["email"],
+            excludes,
+            args.report,
+            end_date=period.end_date,
+            aliases=aliases,
+            transport=transport,
+            period=period,
+        )
+    except (KuperAPIError, GitLabTransportError, PeriodError) as error:
+        sys.exit(f"Error: {redact_secret_text(error, token)}")
+
+    if not isinstance(result, dict):
+        result = {}
+    commits = result.get("commits", [])
+    gaps = result.get("gaps", [])
+    status = result.get("status", "incomplete")
+    period_info = result.get("period", {}) or {}
+    display_period = _period_summary(period_info, period, end_label)
+    scope_summary = _scope_summary(result)
+    display_status = _display_status(status, token)
+    incomplete_footer = (
+        _incomplete_footer(token) if status == STATUS_INCOMPLETE else None
+    )
+    if display_status is None or (
+        status == STATUS_INCOMPLETE and incomplete_footer is None
+    ):
+        sys.exit(
+            redact_secret_text(
+                "Error: coverage status cannot be displayed safely without "
+                "exposing the configured credential.",
+                token,
+            )
+        )
+    print(f"Report period: {display_period}")
+    print(f"Report scope: {scope_summary}")
+    print(f"Coverage status: {display_status}")
+    for line in _gap_lines(gaps):
+        print(line)
+
+    if commits:
+        output.print_console_output(commits, args.report)
+    elif status != STATUS_INCOMPLETE:
+        print("No qualifying commits found within the verified scope.")
+
+    if args.report:
+        now = datetime.datetime.now()
+        safe_username = safe_filename_component(
+            redact_secret_text(user["username"], token)
+        )
+        fname = (
+            f"commit_report_{safe_username}_{now.strftime('%Y-%m-%d_%H-%M-%S')}.html"
+        )
+        report_title = (
+            f"Commit Report for {user['email']} - Period: "
+            f"{period_info.get('start', period.start_date.isoformat())} to "
+            f"{period_info.get('end', end_label)}"
+            if period_info.get("end_at")
+            else f"Commit Report for {user['email']} - Period: {display_period}"
+        )
+        verified_zero = (
+            "No qualifying commits found within the verified scope."
+            if not commits and status != STATUS_INCOMPLETE
+            else ""
+        )
+        report_meta = {
+            "report_status": display_status,
+            "report_status_class": ("alert" if status == STATUS_INCOMPLETE else "ok"),
+            "report_period": display_period,
+            "report_scope": scope_summary,
+            "report_gaps": "\n".join(_gap_lines(gaps)) or "None",
+            "report_detail": _detail_summary(result.get("detail")),
+            "report_zero": verified_zero,
+            "report_generated": utc_generation_date(),
+        }
+        try:
+            report_path = output.generate_report(
+                commits,
+                report_title,
+                fname,
+                report_meta=report_meta,
+                secret=token,
+            )
+        except KuperReportError as error:
+            sys.exit(f"Error: {redact_secret_text(error, token)}")
+        print(f"\nReport generated: {redact_secret_text(report_path, token)}")
+
+    if status == STATUS_INCOMPLETE:
+        print(incomplete_footer)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

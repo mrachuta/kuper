@@ -1,0 +1,8 @@
+<div class="commit">
+  <h3><a href="{{ commit_url }}" target="_blank" rel="noopener noreferrer">{{ commit_message }}</a></h3>
+  <div class="commit-summary">
+    <div><strong>SHA:</strong> {{ sha }} | <strong>Branch:</strong> {{ branch }} | <strong>Date:</strong> {{ date }}</div>
+    <div class="detail-state"><strong>Optional detail:</strong> {{ detail }}</div>
+  </div>
+  <details><summary>Details and Diff</summary><pre>{{ diff_body }}</pre></details>
+</div>

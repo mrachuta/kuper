@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ report_title }}</title>
+  <style>
+    body { font-family: sans-serif; line-height: 1.6; margin: 2em; background: #f6f8fa; color: #24292e; }
+    .commit { border: 1px solid #d1d5da; margin-bottom: 1.5em; padding: 1em; background: white; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f8fa; padding: 1em; }
+    .report-summary { border: 1px solid #d1d5da; padding: 1em; background: white; margin-bottom: 1.5em; }
+    .report-notice { margin: 0 0 1.5em; }
+  </style>
+</head>
+<body>
+  <h1>{{ report_title }}</h1>
+  <p lang="pl" class="report-notice">Niniejszy raport ma charakter zestawienia technicznego i może obejmować commity dodatkowe (kontekstowe, porządkowe lub inne niż działalność twórcza). Wykaz commitów zakwalifikowanych jako praca twórcza określa powiązana notatka autora w systemie raportowania — wyłącznie oba dokumenty łącznie (wraz z właściwą akceptacją/ewidencją wg umowy lub regulaminu) stanowią podstawę do dokumentowania honorarium autorskiego.</p>
+  <section class="report-summary status-{{ report_status_class }}">
+    <p><strong>Coverage status:</strong> {{ report_status }}</p>
+    <p><strong>Generated (UTC):</strong> {{ report_generated }}</p>
+    <p class="verified-empty">{{ report_zero }}</p>
+    <p><strong>Period:</strong> {{ report_period }}</p>
+    <p><strong>Scope:</strong> {{ report_scope }}</p>
+    <p><strong>Optional details:</strong> {{ report_detail }}</p>
+    <pre><strong>Coverage gaps:</strong>
+{{ report_gaps }}</pre>
+  </section>
+{{ report_controls }}
+  {{ commits }}
+  <script>
+    const expandAll = document.getElementById('expand-all');
+    const collapseAll = document.getElementById('collapse-all');
+    if (expandAll && collapseAll) {
+      expandAll.addEventListener('click', () =>
+        document.querySelectorAll('details').forEach((item) => { item.open = true; }));
+      collapseAll.addEventListener('click', () =>
+        document.querySelectorAll('details').forEach((item) => { item.open = false; }));
+    }
+  </script>
+</body>
+</html>

@@ -12,6 +12,9 @@ dependencies = [
     "requests",
 ]
 
+[project.scripts]
+kuper = "kuper.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
@@ -30,11 +33,16 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+kuper = ["templates/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = '-m "not live_e2e"'
 markers = [
-    "e2e: end-to-end tests for kuper CLI against mocked GitLab API",
+    "e2e: offline end-to-end tests for kuper CLI against a mocked or loopback GitLab",
+    "live_e2e: opt-in live GitLab E2E tests (write/delete branches and MRs); require KUPER_RUN_LIVE_E2E=1 and are excluded by default",
 ]
 
 

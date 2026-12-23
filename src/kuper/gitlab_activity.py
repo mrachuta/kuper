@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
 
+import codecs
 import datetime
+import html
 import os
+import re
 import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+from typing import NoReturn
 
-import requests
 import yaml
+
+from .gitlab_transport import (
+    GitLabTransport,
+    GitLabTransportError,
+    redact_secret_value,
+)
 
 RUNNER = r"""
 ⠀⠀⠀⠀⠀⠀⠀⢀⣀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
@@ -23,13 +36,734 @@ RUNNER = r"""
 KUPer :: run for your commmits :: (c) 2026
 """
 
+ZERO_SHA = "0" * 40
+DETAIL_NOT_REQUESTED = "not_requested"
+DETAIL_AVAILABLE = "available"
+DETAIL_UNAVAILABLE = "unavailable"
+STATUS_COMPLETE = "complete"
+STATUS_INCOMPLETE = "incomplete"
+
+
+class KuperAPIError(RuntimeError):
+    """Raised when GitLab data collection cannot produce a complete result."""
+
+
+class KuperReportError(RuntimeError):
+    """Raised when an HTML report cannot be generated safely."""
+
+
+def is_redactable_secret(secret):
+    """Return whether a credential is nonblank and must be redacted from output.
+
+    Every accepted nonblank credential, including one- and two-character
+    values, is subject to redaction. Wording selection handles collisions with
+    diagnostic text; substitution is the final safety net.
+    """
+    return isinstance(secret, str) and bool(secret.strip())
+
+
+def redact_secret_text(value, secret):
+    """Replace occurrences of a configured credential in text output."""
+    text = str(value)
+    if is_redactable_secret(secret):
+        text = redact_secret_value(text, secret)
+    return text
+
+
+def _redact_config_text(text, secrets):
+    candidates = []
+    for secret in secrets:
+        if is_redactable_secret(secret) and secret not in candidates:
+            candidates.append(secret)
+    for secret in sorted(candidates, key=len, reverse=True):
+        text = redact_secret_value(text, secret)
+    return text
+
+
+def _config_secret_candidates(raw_config):
+    """Extract possible credential values from raw config text.
+
+    YAML token scanning handles block/flow mappings, quoted keys, explicit
+    keys, anchors and block scalars (including documents that fail later
+    during parsing); the pattern fallback covers unterminated quoted scalars
+    where tokenization stops before yielding the value.
+    """
+    candidates = []
+
+    def add(value):
+        if (
+            isinstance(value, str)
+            and value.strip()
+            and value not in {"|", ">", "|-", ">-", "|+", ">+"}
+            and value not in candidates
+        ):
+            candidates.append(value)
+
+    tokens = []
+    try:
+        for token in yaml.scan(raw_config):
+            tokens.append(token)
+    except yaml.YAMLError:
+        pass
+
+    for index, token in enumerate(tokens):
+        if not isinstance(token, yaml.tokens.ScalarToken) or token.value != "token":
+            continue
+        if index == 0 or not isinstance(tokens[index - 1], yaml.tokens.KeyToken):
+            continue
+        for candidate in tokens[index + 1 :]:
+            if isinstance(candidate, yaml.tokens.ScalarToken):
+                add(candidate.value)
+                for line in str(candidate.value).splitlines():
+                    add(line.strip())
+                break
+            if isinstance(
+                candidate,
+                (
+                    yaml.tokens.KeyToken,
+                    yaml.tokens.FlowEntryToken,
+                    yaml.tokens.BlockEndToken,
+                    yaml.tokens.FlowMappingEndToken,
+                    yaml.tokens.BlockMappingStartToken,
+                    yaml.tokens.FlowSequenceStartToken,
+                ),
+            ):
+                break
+
+    for value in _raw_token_key_candidates(raw_config):
+        add(value)
+
+    patterns = (
+        "(?<![A-Za-z0-9_-])[\"']?token[\"']?\\s*:\\s*[\"']?([^\\s,\"'}\\]#\\n]+)",
+        '(?<![A-Za-z0-9_-])["\']?token["\']?\\s*:\\s*"([^"\\n]*)"',
+        "(?<![A-Za-z0-9_-])[\"']?token[\"']?\\s*:\\s*'([^'\\n]*)'",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, raw_config):
+            add(match.group(1))
+    block = re.search(
+        r"^\s*(?:-\s*)?token\s*:\s*[|>][-+]?\s*\n((?:[ \t]+[^\n]*\n?)+)",
+        raw_config,
+        re.MULTILINE,
+    )
+    if block:
+        for line in block.group(1).splitlines():
+            add(line.strip())
+    return sorted(candidates, key=len, reverse=True)
+
+
+def _decode_quoted_scalar(content, quote):
+    if quote == '"':
+        try:
+            decoded = yaml.safe_load(f'"{content}"')
+        except yaml.YAMLError:
+            decoded = None
+        if isinstance(decoded, str):
+            return decoded
+        try:
+            return codecs.decode(content, "unicode_escape")
+        except (UnicodeError, ValueError):
+            return content
+    return content.replace("''", "'")
+
+
+def _raw_scalar_values(text):
+    """Return raw and decoded scalar candidates following a token key."""
+    values = []
+    text = text.lstrip()
+    if not text or text[0] in "|>":
+        return values
+    if text[0] == '"':
+        match = re.match(r'"((?:[^"\\\n]|\\.)*)"', text)
+        if match:
+            fragment = match.group(1)
+        else:
+            fragment = text[1:].split("#", 1)[0].rstrip()
+        values.append(fragment)
+        values.append(_decode_quoted_scalar(fragment, '"'))
+        return values
+    if text[0] == "'":
+        match = re.match(r"'((?:[^'\n]|'')*)'", text)
+        if match:
+            fragment = match.group(1)
+        else:
+            fragment = text[1:].strip()
+        values.append(fragment)
+        values.append(_decode_quoted_scalar(fragment, "'"))
+        return values
+    bare = re.split(r"[\s,}\]#]", text, maxsplit=1)[0]
+    if bare:
+        values.append(bare)
+    return values
+
+
+def _raw_token_key_candidates(raw_config):
+    """Extract token values from raw text even when YAML scanning stopped early."""
+    values = []
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_-])"
+        r'(?:"(?P<double>(?:[^"\\\n]|\\.)*)"'
+        r"|'(?P<single>(?:[^'\n]|'')*)'"
+        r"|(?P<plain>token))"
+        r"\s*:(?P<rest>[^\n]*)"
+    )
+    for match in pattern.finditer(raw_config):
+        if match.group("double") is not None:
+            key = _decode_quoted_scalar(match.group("double"), '"')
+        elif match.group("single") is not None:
+            key = _decode_quoted_scalar(match.group("single"), "'")
+        else:
+            key = "token"
+        if key.strip() != "token":
+            continue
+        values.extend(_raw_scalar_values(match.group("rest")))
+    return values
+
+
+def _raw_document_candidates(raw_config):
+    """Collect decoded scalars from a malformed file as conservative secrets.
+
+    When parsing fails, the credential may live behind a representation that
+    cannot be reliably identified as the token value. Treating every scalar in
+    the raw text as a possible credential keeps diagnostics from echoing any
+    of them.
+    """
+    values = []
+    for match in re.finditer(r'"(?:[^"\\\n]|\\.)*"', raw_config):
+        values.extend(_raw_scalar_values(match.group(0)))
+    for match in re.finditer(r"'(?:[^'\n]|'')*'", raw_config):
+        values.extend(_raw_scalar_values(match.group(0)))
+    unquoted = re.sub(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\n]|\'\')*\'', " ", raw_config)
+    for match in re.finditer(r"[^\s:,{}\[\]#?&*!|>\"']+", unquoted):
+        values.append(match.group(0))
+    return values
+
+
+_CONFIG_ERROR_PREFIXES = (
+    "Error",
+    "Invalid configuration",
+    "Configuration error",
+    "Config problem",
+    "Config validation failed",
+    "Invalid config",
+    "Invalid",
+    "Config invalid",
+    "Bad config",
+    "Bad",
+    "Input invalid",
+    "Load failed",
+)
+
+_FIELD_VERBS = (
+    "must be",
+    "must hold",
+    "must name",
+    "must use",
+    "must list",
+    "must contain",
+    "must supply",
+    "must accept",
+    "must take",
+    "needs",
+    "need",
+    "expects",
+    "requires",
+    "should be",
+    "should hold",
+    "accepts",
+    "takes",
+    "allows",
+    "holds",
+    "wants",
+)
+
+_LIST_KINDS = (
+    "a list of strings",
+    "a sequence of strings",
+    "a list of text entries",
+    "a sequence of text entries",
+    "a list of text paths",
+    "a sequence of text paths",
+    "a list of text values",
+    "a sequence of text values",
+    "a list of words",
+    "a sequence of words",
+    "a list of paths",
+    "a sequence of paths",
+    "list of strings",
+    "sequence of strings",
+    "array of strings",
+    "array of text entries",
+    "array of text paths",
+    "array of text values",
+    "array of words",
+    "list of text values",
+    "list of paths",
+    "set of strings",
+    "set of text values",
+    "collection of strings",
+    "collection of text paths",
+    "collection of text values",
+    "catalog of paths",
+    "series of strings",
+    "inventory of paths",
+)
+
+
+def _field_variants(fields):
+    variants = []
+    for field in fields:
+        for verb in _FIELD_VERBS:
+            for kind in _LIST_KINDS:
+                variants.append(f"{field} {verb} {kind}")
+    return variants
+
+
+def _excludes_bodies():
+    fields = (
+        "'excludes'",
+        "repository exclusions",
+        "the exclusions setting",
+        "the exclusion-path setting",
+        "exclusion paths",
+        "exclude paths",
+        "omit paths",
+        "skip paths",
+        "path skips",
+        "path omissions",
+        "omit list",
+        "skip list",
+        "exclusion list",
+        "excluded paths",
+        "ignored paths",
+        "repository skips",
+        "exclude rules",
+        "skip rules",
+        "omit rules",
+        "exclusions",
+    )
+    return _field_variants(fields)
+
+
+def _author_email_bodies():
+    fields = (
+        "'author_emails'",
+        "author alias emails",
+        "the author-emails setting",
+        "the alias-email setting",
+        "author email entries",
+        "alias email entries",
+        "author alias list",
+        "alias emails",
+        "author emails",
+        "email aliases",
+        "alias paths",
+        "mail entries",
+    )
+    return _field_variants(fields)
+
+
+def _invalid_yaml_bodies():
+    subjects = (
+        "config",
+        "config file",
+        "configuration file",
+        "selected document",
+        "supplied document",
+        "document",
+        "file",
+        "configuration",
+        "YAML document",
+    )
+    problems = (
+        "invalid YAML syntax",
+        "invalid YAML",
+        "invalid syntax",
+        "bad YAML syntax",
+        "bad YAML",
+        "invalid YAML structure",
+        "YAML syntax wrong",
+        "YAML syntax invalid",
+        "YAML structure wrong",
+        "YAML fault",
+        "YAML problem",
+        "YAML parse failed",
+        "YAML could not be parsed",
+        "cannot parse YAML",
+        "failed to parse YAML",
+        "not valid YAML",
+        "unreadable YAML",
+        "malformed YAML",
+        "broken YAML",
+        "config markup invalid",
+        "invalid config markup",
+        "invalid structure",
+        "syntax wrong",
+    )
+    variants = [str(item) for item in problems]
+    for subject in subjects:
+        for problem in problems:
+            variants.append(f"{problem} in {subject}")
+            variants.append(f"{subject}: {problem}")
+            variants.append(f"{subject} has {problem}")
+    return variants
+
+
+def _non_mapping_bodies():
+    subjects = (
+        "config",
+        "config file",
+        "selected file",
+        "supplied document",
+        "document",
+        "file",
+        "configuration",
+        "YAML document",
+    )
+    requirements = (
+        "must contain a YAML mapping",
+        "must contain a mapping object",
+        "must be a YAML mapping",
+        "must be a mapping",
+        "must be key-value settings",
+        "must contain named settings",
+        "must hold key-value settings",
+        "root must be a mapping",
+        "root must be key-value settings",
+        "should be a mapping",
+        "needs a mapping",
+        "requires a mapping",
+        "is not a mapping",
+        "is not a key-value document",
+        "is invalid for a mapping",
+        "must hold map",
+        "must contain map",
+        "must hold record",
+        "must hold dictionary",
+        "must hold settings",
+        "must hold named values",
+        "is not a map",
+        "is not a record",
+        "not a mapping",
+        "not a map",
+    )
+    variants = [str(item) for item in requirements]
+    for subject in subjects:
+        for requirement in requirements:
+            variants.append(f"{subject} {requirement}")
+    return variants
+
+
+def _missing_token_bodies():
+    subjects = (
+        "'token'",
+        "token setting",
+        "token field",
+        "token value",
+        "login setting",
+        "auth setting",
+        "auth value",
+        "login value",
+        "credential setting",
+        "login pass",
+        "auth pass",
+        "login",
+        "login name",
+        "access key",
+        "API key",
+        "key value",
+    )
+    phrases = (
+        "not found in config file",
+        "is missing from config file",
+        "is missing",
+        "not present",
+        "absent",
+        "is absent",
+        "is required",
+        "must be present",
+        "must be supplied",
+        "was not provided",
+        "is not set",
+        "is unset",
+        "cannot be absent",
+        "does not exist",
+        "not defined",
+        "is needed",
+        "is compulsory",
+        "is mandatory",
+        "must exist",
+        "is missing",
+        "not supplied",
+        "missing from config",
+        "missing",
+    )
+    variants = [str(item) for item in phrases]
+    for subject in subjects:
+        for phrase in phrases:
+            variants.append(f"{subject} {phrase}")
+    return variants
+
+
+def _invalid_token_bodies():
+    fields = (
+        "'token'",
+        "the token setting",
+        "token value",
+        "login value",
+        "login pass",
+        "auth pass",
+        "auth value",
+        "credential value",
+        "login setting",
+        "login",
+        "auth",
+        "pass",
+        "credential",
+    )
+    verbs = (
+        "must be",
+        "must hold",
+        "must name",
+        "must contain",
+        "must supply",
+        "needs",
+        "requires",
+        "should be",
+        "accepts",
+        "takes",
+        "holds",
+        "wants",
+        "need",
+    )
+    kinds = (
+        "a non-empty string",
+        "a non-empty text value",
+        "non-empty text",
+        "nonblank string",
+        "nonblank text",
+        "non-empty value",
+        "text value",
+        "string value",
+        "non-empty text string",
+        "nonblank value",
+        "non-empty string value",
+        "text entry",
+        "valid text",
+        "present text",
+        "filled text",
+        "non-empty word",
+        "nonblank word",
+        "non-empty setting",
+        "text string",
+        "string text",
+    )
+    standalone = (
+        "'token' must be a non-empty string",
+        "'token' must be a non-empty text value",
+        "the 'token' setting must be non-empty text",
+        "provide a non-blank text value for 'token'",
+        "provide a nonblank text value for 'token'",
+        "token setting must be non-empty string",
+        "token value must be nonblank text",
+        "login pass must hold nonblank string",
+        "login must hold non-empty text",
+        "auth pass must hold non-empty text",
+        "token must be non-empty text",
+        "token must be nonblank string",
+        "login pass must be present text",
+        "auth pass must be present text",
+        "login value must hold non-empty text",
+        "token field must contain text",
+        "token setting needs text",
+        "token setting needs a value",
+        "token value cannot be blank",
+        "token value must not be blank",
+        "supply nonblank text for token",
+        "supply a nonblank text value for the login setting",
+        "supply a nonblank text value for the auth setting",
+    )
+    variants = [str(item) for item in standalone]
+    for field in fields:
+        for verb in verbs:
+            for kind in kinds:
+                variants.append(f"{field} {verb} {kind}")
+    return variants
+
+
+def _report_conflict_bodies():
+    return [
+        "configured credential conflicts with mandatory report content; no report was written.",
+        "configured credential conflicts with mandatory report content; no report was written",
+        "credential conflicts with mandatory report content; no report was written.",
+        "credential conflict in mandatory report content; no report was written.",
+        "report content conflicts with the configured credential; nothing was written.",
+        "the configured credential collides with mandatory report content; no report was written.",
+        "could not generate report: configured credential conflicts with mandatory report content; no report was written.",
+        "report failed: auth pass colliding with compulsory output; no output artifact.",
+        "auth pass colliding with compulsory output; no output artifact.",
+        "Report clash: login pass conflicts with mandatory output; no output artifact.",
+        "Mandatory output clash with auth pass; no output artifact.",
+        "Auth pass collision with mandatory output; no artifact.",
+        "No report: auth pass collision with compulsory output.",
+        "No artifact: auth pass collision with compulsory output.",
+        "Output collision with login pass; no artifact.",
+        "Login pass collision; no output artifact.",
+    ]
+
+
+_REPORT_ERROR_PREFIXES = (
+    "Error",
+    "Report error",
+    "Report failed",
+    "Report problem",
+    "Fail",
+    "Invalid report",
+    "Output failed",
+    "Bad report",
+)
+
+
+def _with_position(bodies, position):
+    if not position:
+        return list(bodies)
+    return [f"{body}{position}" for body in bodies] + list(bodies)
+
+
+def _safe_config_message(bodies, secrets, prefixes=_CONFIG_ERROR_PREFIXES):
+    """Pick an actionable diagnostic that does not contain any secret."""
+    active = [secret for secret in secrets if is_redactable_secret(secret)]
+    for prefix in prefixes:
+        if any(secret in prefix for secret in active):
+            continue
+        for body in bodies:
+            if any(secret in body for secret in active):
+                continue
+            message = f"{prefix}: {body}"
+            if not any(secret in message for secret in active):
+                return message
+    default = f"{prefixes[0]}: {bodies[0]}"
+    return _redact_config_text(default, secrets)
+
+
+def normalize_excludes(excludes):
+    prefixes = []
+    seen = set()
+    for exclude in excludes or []:
+        if not isinstance(exclude, str):
+            continue
+        prefix = exclude.strip().strip("/").strip()
+        if not prefix or prefix in seen:
+            continue
+        seen.add(prefix)
+        prefixes.append(prefix)
+    return prefixes
+
+
+def is_excluded_path(path, prefixes):
+    normalized = str(path).strip().strip("/")
+    return any(
+        prefix and (normalized == prefix or normalized.startswith(f"{prefix}/"))
+        for prefix in prefixes
+    )
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.astimezone(datetime.timezone.utc)
+
+
+def is_full_commit_id(value):
+    return (
+        isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value) is not None
+    )
+
+
+def is_zero_sha(value):
+    return not value or set(str(value)) == {"0"}
+
+
+def branch_from_push_ref(push_ref):
+    if not isinstance(push_ref, str) or not push_ref.strip():
+        return None
+    ref = push_ref.strip()
+    if ref.startswith("refs/heads/"):
+        return ref[len("refs/heads/") :] or None
+    if ref.startswith("refs/"):
+        return None
+    return ref
+
+
+def format_diff(diff_list):
+    parts = []
+    for entry in diff_list:
+        if not isinstance(entry, dict):
+            continue
+        old_path = entry.get("old_path")
+        new_path = entry.get("new_path")
+        if entry.get("renamed_file"):
+            header = f"--- [RENAMED] {old_path} -> {new_path} ---"
+        elif entry.get("deleted_file"):
+            header = f"--- [DELETED] {old_path} ---"
+        elif entry.get("new_file"):
+            header = f"--- [ADDED] {new_path} ---"
+        else:
+            header = f"--- [MODIFIED] {new_path or old_path} ---"
+        old_mode = entry.get("a_mode")
+        new_mode = entry.get("b_mode")
+        if old_mode and new_mode and old_mode != new_mode:
+            header = f"{header}\nmode: {old_mode} -> {new_mode}"
+        parts.append(f"{header}\n{entry.get('diff')}")
+    return "\n\n".join(parts)
+
 
 class KuperService:
     """Business operations for config loading and GitLab commit collection."""
 
-    def __init__(self, http_client=requests, yaml_module=yaml):
+    def __init__(
+        self,
+        http_client=None,
+        yaml_module=yaml,
+        clock=time.monotonic,
+        sleeper=time.sleep,
+        wall_clock=time.time,
+    ):
         self.http_client = http_client
         self.yaml_module = yaml_module
+        self.clock = clock
+        self.sleeper = sleeper
+        self.wall_clock = wall_clock
+        self.transport = None
+
+    def create_transport(self, instance_url, token):
+        transport = GitLabTransport(
+            instance_url,
+            token,
+            http_client=self.http_client,
+            clock=self.clock,
+            sleeper=self.sleeper,
+            wall_clock=self.wall_clock,
+        )
+        self.transport = transport
+        return transport
+
+    def _active_transport(self, instance_url, token, transport=None):
+        if transport is not None:
+            self.transport = transport
+            return transport
+        if self.transport is None:
+            return self.create_transport(instance_url, token)
+        return self.transport
 
     def get_config(self, config_path="config.yaml"):
         """Read the configuration file."""
@@ -37,26 +771,144 @@ class KuperService:
             print(f"Error: Config file not found at '{config_path}'")
             sys.exit(1)
 
-        with open(config_path, "r") as config_file:
-            config = self.yaml_module.safe_load(config_file)
+        try:
+            with open(config_path, "r", encoding="utf-8") as config_file:
+                raw_config = config_file.read()
+        except UnicodeDecodeError:
+            sys.exit(f"Error: Could not decode config file at '{config_path}' as UTF-8")
+        except OSError:
+            sys.exit(
+                f"Error: Could not read config file at '{config_path}' "
+                "(access error)"
+            )
+
+        candidates = _config_secret_candidates(raw_config)
+
+        def fail(bodies, *secrets) -> NoReturn:
+            secrets_list = (*secrets, *candidates)
+            if isinstance(bodies, str):
+                bodies = [bodies]
+            sys.exit(_safe_config_message(bodies, secrets_list))
+
+        try:
+            config = self.yaml_module.safe_load(raw_config)
+        except yaml.YAMLError as error:
+            mark = getattr(error, "problem_mark", None)
+            position = ""
+            if mark is not None:
+                position = f" (line {mark.line + 1}, column {mark.column + 1})"
+            yaml_bodies = [
+                "invalid YAML in config file",
+                "invalid YAML syntax in the selected document",
+                "invalid syntax in config file",
+                "invalid syntax in the supplied document",
+                "config file could not be parsed as YAML",
+                "config file could not be parsed",
+                "the supplied file has invalid syntax",
+                "the supplied document could not be parsed",
+            ]
+            yaml_bodies.extend(_invalid_yaml_bodies())
+            fail(
+                _with_position(yaml_bodies, position),
+                *_raw_document_candidates(raw_config),
+            )
+
+        if not isinstance(config, dict):
+            bodies = [
+                "config file must contain a YAML mapping",
+                "config file must contain a mapping object",
+                "config file must be a YAML document with named settings",
+                "config file root must be a key-value YAML document",
+                "the selected file must contain key-value settings",
+                "the supplied document must be a mapping of settings",
+            ]
+            bodies.extend(_non_mapping_bodies())
+            fail(bodies)
 
         if "token" not in config:
-            print("Error: 'token' not found in config file.")
+            bodies = [
+                "'token' not found in config file.",
+                "required 'token' setting is missing from config file.",
+                "config file does not define the required 'token' setting.",
+            ]
+            bodies.extend(_missing_token_bodies())
+            print(_safe_config_message(bodies, candidates))
             sys.exit(1)
+
+        token = config["token"]
+        if not isinstance(token, str) or not token.strip():
+            fail(
+                [
+                    "'token' must be a non-empty string",
+                    "'token' must be a non-empty text value",
+                    "the 'token' setting must be non-empty text",
+                    "provide a non-blank text value for 'token'",
+                ]
+                + _invalid_token_bodies(),
+                token,
+            )
+
+        field_types = (
+            "a list of strings",
+            "a sequence of strings",
+            "a list of text entries",
+            "a sequence of text entries",
+            "a list of text paths",
+            "a sequence of text paths",
+        )
+        excludes = config.get("excludes", [])
+        if not isinstance(excludes, list) or not all(
+            isinstance(exclude, str) for exclude in excludes
+        ):
+            bodies = [
+                f"{field} must be {kind}"
+                for field in (
+                    "'excludes'",
+                    "repository exclusions",
+                    "the exclusions setting",
+                    "the exclusion-path setting",
+                )
+                for kind in field_types
+            ]
+            bodies.extend(_excludes_bodies())
+            fail(bodies, token)
+
+        author_emails = config.get("author_emails", [])
+        if not isinstance(author_emails, list) or not all(
+            isinstance(email, str) for email in author_emails
+        ):
+            bodies = [
+                f"{field} must be {kind}"
+                for field in (
+                    "'author_emails'",
+                    "author alias emails",
+                    "the author-emails setting",
+                    "the alias-email setting",
+                )
+                for kind in field_types
+            ]
+            bodies.extend(_author_email_bodies())
+            fail(bodies, token)
 
         return config
 
-    def get_current_user(self, instance_url, token):
-        """Fetch current user's profile details."""
-        headers = {"PRIVATE-TOKEN": token}
-        user_url = f"{instance_url}/api/v4/user"
+    def get_current_user(self, instance_url, token, transport=None):
+        """Fetch current user's profile details through the governed transport."""
+        transport = self._active_transport(instance_url, token, transport)
         try:
-            response = self.http_client.get(user_url, headers=headers, timeout=10)
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException as error:
-            print(f"Error fetching current user details: {error}")
+            data = transport.get_json(
+                "/api/v4/user", timeout=10, context="GitLab user profile"
+            )
+        except GitLabTransportError as error:
+            print(
+                f"Error fetching current user details: "
+                f"{redact_secret_text(error, token)}"
+            )
             return None
+        if not isinstance(data, dict):
+            print("Error fetching current user details: unexpected response")
+            return None
+        return data
 
     def get_gitlab_commits(
         self,
@@ -67,324 +919,812 @@ class KuperService:
         excludes=None,
         fetch_diffs=False,
         end_date=None,
+        aliases=None,
+        transport=None,
+        run_started_at=None,
+        period=None,
     ):
-        """Fetch user's commits from GitLab API."""
-        if excludes is None:
-            excludes = []
-        exclude_prefixes = [
-            exclude.strip().strip("/") for exclude in excludes if exclude.strip()
-        ]
-        headers = {"PRIVATE-TOKEN": token}
-        start_at = start_date.replace(tzinfo=datetime.timezone.utc)
-        end_of_day = None
-        end_at = None
-        if end_date:
-            end_of_day = end_date.replace(
-                hour=23, minute=59, second=59, microsecond=999999
-            )
-            end_at = end_of_day.replace(tzinfo=datetime.timezone.utc)
+        """Collect verified commit rows and coverage for the reporting period."""
+        instance_url = instance_url.rstrip("/")
+        exclude_prefixes = normalize_excludes(excludes)
+        primary_email = str(user_email).strip()
+        clean_aliases = sorted(
+            {
+                str(alias).strip()
+                for alias in (aliases or [])
+                if isinstance(alias, str)
+                and str(alias).strip()
+                and str(alias).strip().lower() != primary_email.lower()
+            },
+            key=str.lower,
+        )
+        accepted_authors = [primary_email] + clean_aliases
+        allowed_emails = {email.lower() for email in accepted_authors}
+        transport = self._active_transport(instance_url, token, transport)
+        if run_started_at is None:
+            run_started_at = datetime.datetime.now(datetime.timezone.utc)
+        if run_started_at.tzinfo is None:
+            run_started_at = run_started_at.replace(tzinfo=datetime.timezone.utc)
+        if period is None:
+            from .cli import build_report_period
 
-        projects_to_scan = {}
-        skipped_repos = set()
-        mr_commits = []
-        squashed_shas = set()
-        merge_shas = set()
+            period = build_report_period(start_date, end_date, now=run_started_at)
 
-        def normalize_project_id(project_id):
-            if project_id is None:
-                return None
-            return str(project_id)
+        gaps = []
+        gap_keys = set()
 
-        def repo_is_excluded(repo_name):
-            normalized_repo = repo_name.strip().strip("/")
-            return any(
-                normalized_repo == exclude
-                or normalized_repo.startswith(f"{exclude}/")
-                for exclude in exclude_prefixes
-            )
-
-        def branch_from_push_ref(push_ref):
-            if not push_ref:
-                return None
-            if push_ref.startswith("refs/heads/"):
-                return push_ref.replace("refs/heads/", "", 1)
-            if push_ref.startswith("refs/"):
-                return None
-            return push_ref
-
-        events_params = {"after": start_date.strftime("%Y-%m-%d"), "per_page": 100}
-        if end_date:
-            events_params["before"] = (end_date + datetime.timedelta(days=1)).strftime(
-                "%Y-%m-%d"
-            )
-        events_url = f"{instance_url}/api/v4/events"
-        while events_url:
-            try:
-                response = self.http_client.get(
-                    events_url, headers=headers, params=events_params, timeout=20
-                )
-                response.raise_for_status()
-                for event in response.json():
-                    project_id = normalize_project_id(event.get("project_id"))
-                    if not project_id:
-                        continue
-                    if project_id not in projects_to_scan:
-                        projects_to_scan[project_id] = {"branches": set()}
-                    branch = branch_from_push_ref(event.get("push_data", {}).get("ref"))
-                    if branch:
-                        projects_to_scan[project_id]["branches"].add(branch)
-                events_url = response.links.get("next", {}).get("url")
-                events_params = None
-            except requests.exceptions.RequestException:
-                break
-
-        for pid in list(projects_to_scan.keys()):
-            mr_url = f"{instance_url}/api/v4/projects/{pid}/merge_requests"
-            mr_params = {
-                "updated_after": start_date.strftime("%Y-%m-%dT00:00:00Z"),
-                "per_page": 100,
-            }
-            try:
-                response = self.http_client.get(
-                    mr_url, headers=headers, params=mr_params, timeout=20
-                )
-                if response.status_code == 200:
-                    for mr in response.json():
-                        merge_commit_sha = mr.get("merge_commit_sha")
-                        if merge_commit_sha:
-                            merge_shas.add(merge_commit_sha[:8])
-                        projects_to_scan[pid]["branches"].add(mr.get("target_branch"))
-                        projects_to_scan[pid]["branches"].add(mr.get("source_branch"))
-                        if mr.get("squash_commit_sha"):
-                            squashed_shas.add(mr.get("squash_commit_sha")[:8])
-
-                        mrc_url = (
-                            f"{instance_url}/api/v4/projects/{pid}/"
-                            f"merge_requests/{mr['iid']}/commits"
-                        )
-                        try:
-                            mrc_resp = self.http_client.get(
-                                mrc_url, headers=headers, timeout=15
-                            )
-                            if mrc_resp.status_code == 200:
-                                for commit in mrc_resp.json():
-                                    if (
-                                        merge_commit_sha
-                                        and commit.get("id") == merge_commit_sha
-                                    ):
-                                        continue
-                                    if commit.get("author_email") == user_email:
-                                        commit["project_id"] = pid
-                                        commit["source_branch"] = mr.get(
-                                            "source_branch"
-                                        ) or mr.get("target_branch")
-                                        mr_commits.append(commit)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-
-        try:
-            response = self.http_client.get(
-                f"{instance_url}/api/v4/projects?membership=true&per_page=100",
-                headers=headers,
-                timeout=20,
-            )
-            if response.status_code == 200:
-                for project in response.json():
-                    pid = normalize_project_id(project.get("id"))
-                    if not pid:
-                        continue
-                    if pid not in projects_to_scan:
-                        projects_to_scan[pid] = {"branches": set()}
-                    projects_to_scan[pid]["path_with_namespace"] = project.get(
-                        "path_with_namespace"
-                    )
-        except Exception:
-            pass
-
-        active_branches = []
-        excluded_project_ids = set()
-        for pid, data in projects_to_scan.items():
-            if "path_with_namespace" not in data:
-                try:
-                    response = self.http_client.get(
-                        f"{instance_url}/api/v4/projects/{pid}",
-                        headers=headers,
-                        timeout=10,
-                    )
-                    if response.status_code == 200:
-                        data["path_with_namespace"] = response.json().get(
-                            "path_with_namespace"
-                        )
-                except Exception:
-                    data["path_with_namespace"] = "Unknown Project"
-
-            repo_name = data.get("path_with_namespace", "Unknown Project")
-            if repo_is_excluded(repo_name):
-                if repo_name not in skipped_repos:
-                    print(f"INFO: Skipping repository '{repo_name}' (excluded).")
-                    skipped_repos.add(repo_name)
-                excluded_project_ids.add(pid)
-                continue
-
-            for branch in data["branches"]:
-                if branch:
-                    active_branches.append((pid, repo_name, branch))
-
-        all_commits = []
-        processed_shas = {}
-
-        def commit_created_at(commit):
-            return datetime.datetime.fromisoformat(
-                commit["created_at"].replace("Z", "+00:00")
-            )
-
-        def commit_is_in_period(commit):
-            created_at = commit_created_at(commit)
-            if created_at < start_at:
-                return False
-            if end_at and created_at > end_at:
-                return False
-            return True
-
-        def process_commit(commit, pid, repo_name, branch, is_mr=False):
-            if repo_is_excluded(repo_name):
-                if repo_name not in skipped_repos:
-                    print(f"INFO: Skipping repository '{repo_name}' (excluded).")
-                    skipped_repos.add(repo_name)
+        def add_gap(stage, scope, reason, description):
+            key = (stage, scope, reason)
+            if key in gap_keys:
                 return
-
-            if not commit_is_in_period(commit):
-                return
-
-            short_sha = commit["short_id"]
-            if short_sha in processed_shas:
-                previous_branch = processed_shas[short_sha]
-                reason = f"already processed in branch '{previous_branch}'"
-                if is_mr:
-                    reason = (
-                        "already processed as part of MR to target branch "
-                        f"'{previous_branch}'"
-                    )
-                print(
-                    f"INFO: Skipping duplicate commit {short_sha} "
-                    f"in {repo_name} ({reason})"
-                )
-                return
-
-            if short_sha in squashed_shas:
-                print(
-                    f"INFO: Skipping squashed commit {short_sha} in {repo_name} "
-                    "(result of merge request with squash)"
-                )
-                return
-            if short_sha in merge_shas:
-                print(
-                    f"INFO: Skipping merge commit {short_sha} in {repo_name} "
-                    "(result of merge request merged on behalf of another user)"
-                )
-                return
-
-            processed_shas[short_sha] = branch
-            diff_text = ""
-            if fetch_diffs:
-                try:
-                    response = self.http_client.get(
-                        f"{instance_url}/api/v4/projects/{pid}/repository/commits/"
-                        f"{commit['id']}/diff",
-                        headers=headers,
-                        timeout=15,
-                    )
-                    if response.status_code == 200:
-                        diff_parts = []
-                        for diff in response.json():
-                            old_path = diff.get("old_path")
-                            new_path = diff.get("new_path")
-                            if diff.get("renamed_file"):
-                                header = f"--- [RENAMED] {old_path} -> {new_path} ---"
-                            elif diff.get("deleted_file"):
-                                header = f"--- [DELETED] {old_path} ---"
-                            elif diff.get("new_file"):
-                                header = f"--- [ADDED] {new_path} ---"
-                            else:
-                                header = f"--- [MODIFIED] {new_path or old_path} ---"
-
-                            old_mode = diff.get("a_mode")
-                            new_mode = diff.get("b_mode")
-                            if old_mode and new_mode and old_mode != new_mode:
-                                header = f"{header}\nmode: {old_mode} -> {new_mode}"
-                            diff_parts.append(f"{header}\n{diff.get('diff')}")
-                        diff_text = "\n\n".join(diff_parts)
-                except Exception:
-                    pass
-
-            all_commits.append(
+            gap_keys.add(key)
+            gaps.append(
                 {
-                    "repo_name": repo_name,
-                    "date": commit_created_at(commit).strftime("%Y-%m-%d %H:%M"),
-                    "branch": branch,
-                    "short_sha": short_sha,
-                    "url": commit["web_url"],
-                    "message": commit["message"].strip(),
-                    "diff": diff_text,
+                    "stage": stage,
+                    "scope": scope,
+                    "reason": reason,
+                    "description": description,
                 }
             )
 
-        for commit in mr_commits:
-            pid = commit["project_id"]
-            if pid in excluded_project_ids:
-                continue
-            repo_name = projects_to_scan.get(pid, {}).get(
-                "path_with_namespace", "Unknown"
+        # 1. Discover push events in the padded Activity window, then filter by
+        # the exact UTC period.
+        events_params = {
+            "after": (period.start_date - datetime.timedelta(days=1)).isoformat(),
+            "per_page": 100,
+        }
+        if period.end_date is not None:
+            before_day = period.end_date + datetime.timedelta(days=1)
+        else:
+            before_day = period.cutoff.astimezone(datetime.timezone.utc).date() + (
+                datetime.timedelta(days=1)
             )
-            process_commit(commit, pid, repo_name, commit["source_branch"], is_mr=True)
+        events_params["before"] = before_day.isoformat()
 
-        for pid, repo_name, branch in active_branches:
-            print(f"Fetching commits for '{repo_name}' on branch '{branch}'...")
-            params = {
-                "ref_name": branch,
-                "since": start_date.isoformat(),
-                "author": user_email,
-                "per_page": 100,
+        pushes = []
+        try:
+            events = transport.get_paginated(
+                "/api/v4/events",
+                params=events_params,
+                context="GitLab events",
+            )
+        except GitLabTransportError as error:
+            add_gap(
+                "activity",
+                f"{instance_url} events",
+                "push activity unavailable",
+                f"Could not read the Activity push events for the period: {error}",
+            )
+            events = []
+
+        for index, event in enumerate(events, start=1):
+            if not isinstance(event, dict):
+                add_gap(
+                    "discovery",
+                    f"activity entry {index}",
+                    "malformed activity entry",
+                    "An Activity response entry is not an object, so its push "
+                    "evidence cannot be evaluated and coverage is incomplete.",
+                )
+                continue
+            action_name = str(event.get("action_name") or "").strip().lower()
+            push_data = event.get("push_data")
+            looks_like_push = (
+                "push_data" in event
+                or "pushed" in action_name
+                or action_name in {"deleted", "removed"}
+            )
+            if not looks_like_push:
+                continue
+            project_id = event.get("project_id")
+            pid = None if project_id in (None, "") else str(project_id)
+            event_id = event.get("id")
+            moment = parse_timestamp(event.get("created_at"))
+            if not pid:
+                add_gap(
+                    "discovery",
+                    f"event {event_id}",
+                    "missing project reference",
+                    "A push event lacks a project reference, so its repository "
+                    "cannot be scoped or verified.",
+                )
+                continue
+            if moment is None:
+                add_gap(
+                    "discovery",
+                    f"project {pid} event {event_id}",
+                    "missing event timestamp",
+                    "A push event lacks a usable timestamp, so in-period "
+                    "membership cannot be verified.",
+                )
+                continue
+            if not period.contains(moment):
+                continue
+            if not isinstance(push_data, dict):
+                add_gap(
+                    "discovery",
+                    f"project {pid} event {event_id}",
+                    "missing push metadata",
+                    "A push event carries no push_data block, so its branch "
+                    "and range cannot be verified.",
+                )
+                continue
+            ref = push_data.get("ref")
+            ref_type = str(push_data.get("ref_type") or "").strip().lower()
+            if ref_type == "tag" or (
+                isinstance(ref, str) and ref.startswith("refs/tags/")
+            ):
+                continue
+            branch = branch_from_push_ref(ref)
+            if not branch:
+                add_gap(
+                    "discovery",
+                    f"project {pid} event {event_id}",
+                    "missing branch reference",
+                    "A push event does not identify a branch, so KUPer cannot "
+                    "choose a bounded branch to verify.",
+                )
+                continue
+            before = push_data.get("commit_from", push_data.get("before"))
+            after = push_data.get("commit_to", push_data.get("after"))
+            pushes.append(
+                {
+                    "event_id": event_id,
+                    "project_id": pid,
+                    "branch": branch,
+                    "timestamp": moment,
+                    "action": str(push_data.get("action") or "").strip().lower(),
+                    "action_name": action_name,
+                    "commit_count": push_data.get("commit_count"),
+                    "before": before.strip() if isinstance(before, str) else None,
+                    "after": after.strip() if isinstance(after, str) else None,
+                }
+            )
+
+        # 2. Project metadata and exclusions before any branch/MR/diff lookup.
+        project_ids = sorted({push["project_id"] for push in pushes})
+        projects = {}
+        excluded_projects = set()
+        skipped_reports = set()
+        for pid in project_ids:
+            if transport.terminal_error is not None:
+                break
+            try:
+                data = transport.get_json(
+                    f"/api/v4/projects/{pid}",
+                    context=f"project metadata for project {pid}",
+                )
+            except GitLabTransportError as error:
+                projects[pid] = None
+                add_gap(
+                    "project metadata",
+                    f"project {pid}",
+                    "metadata unavailable",
+                    f"Could not read project {pid} metadata to verify its path "
+                    f"and exclusions: {error}",
+                )
+                continue
+            path = data.get("path_with_namespace") if isinstance(data, dict) else None
+            if not isinstance(path, str) or not path.strip():
+                projects[pid] = None
+                add_gap(
+                    "project metadata",
+                    f"project {pid}",
+                    "missing project path",
+                    f"Project {pid} metadata lacks path_with_namespace, so its "
+                    "scope and exclusions cannot be verified.",
+                )
+                continue
+            projects[pid] = {
+                "id": pid,
+                "path": path.strip(),
+                "default_branch": (
+                    data.get("default_branch")
+                    if isinstance(data.get("default_branch"), str)
+                    else None
+                ),
             }
-            if end_of_day:
-                params["until"] = end_of_day.isoformat()
-            url = f"{instance_url}/api/v4/projects/{pid}/repository/commits"
-            while url:
-                try:
-                    response = self.http_client.get(
-                        url, headers=headers, params=params, timeout=20
+            if is_excluded_path(path, exclude_prefixes):
+                excluded_projects.add(pid)
+                if path not in skipped_reports:
+                    skipped_reports.add(path)
+                    print(
+                        f"INFO: Skipping repository "
+                        f"'{redact_secret_text(path, token)}' (excluded)."
                     )
-                    response.raise_for_status()
-                    commits = response.json()
-                    if not commits:
-                        break
-                    for commit in commits:
-                        process_commit(commit, pid, repo_name, branch)
-                    url = response.links.get("next", {}).get("url")
-                    params = None
-                except Exception:
-                    break
 
-        return sorted(all_commits, key=lambda item: (item["repo_name"], item["date"]))
+        included_pids = sorted(
+            pid
+            for pid, data in projects.items()
+            if data is not None and pid not in excluded_projects
+        )
+        discovered_branches = {}
+        for push in pushes:
+            if push["project_id"] in included_pids:
+                discovered_branches.setdefault(push["project_id"], set()).add(
+                    push["branch"]
+                )
+
+        # 3. Direct push-range evidence via revision-range commit lists. This
+        # avoids diff-producing compare responses when optional diffs are off.
+        range_support = None
+        range_cache = {}
+        classification_cache = {}
+
+        def ensure_range_support(pid, sample_sha):
+            nonlocal range_support
+            if range_support is not None:
+                return range_support
+            if transport.terminal_error is not None:
+                range_support = False
+                return False
+            try:
+                probe = transport.get_paginated(
+                    f"/api/v4/projects/{pid}/repository/commits",
+                    params={
+                        "ref_name": f"{sample_sha}..{sample_sha}",
+                        "per_page": 1,
+                    },
+                    context="push range capability check",
+                )
+            except GitLabTransportError as error:
+                range_support = False
+                add_gap(
+                    "push evidence",
+                    "push range capability",
+                    "push range API unavailable",
+                    "GitLab revision-range commit evidence could not be "
+                    "verified for this run; KUPer will not fall back to "
+                    f"diff-producing repository comparisons: {error}",
+                )
+                return False
+            if probe:
+                range_support = False
+                add_gap(
+                    "push evidence",
+                    "push range capability",
+                    "push range API unsupported",
+                    "The GitLab instance returned commits for an empty revision "
+                    "range, so direct push-range evidence is not supported by "
+                    "this API/version. KUPer will not claim conformance or fall "
+                    "back to diff-producing repository comparisons.",
+                )
+                return False
+            range_support = True
+            return True
+
+        def read_range(pid, before, after):
+            key = (pid, before, after)
+            if key in range_cache:
+                return range_cache[key]
+            try:
+                entries = transport.get_paginated(
+                    f"/api/v4/projects/{pid}/repository/commits",
+                    params={
+                        "ref_name": f"{before}..{after}",
+                        "per_page": 100,
+                    },
+                    context=(f"push range {before[:8]}..{after[:8]} in project {pid}"),
+                )
+            except GitLabTransportError as error:
+                range_cache[key] = ("error", str(error))
+                return range_cache[key]
+            range_cache[key] = ("ok", entries)
+            return range_cache[key]
+
+        def classify_commit(pid, sha, scope_label):
+            key = (pid, sha)
+            if key in classification_cache:
+                return classification_cache[key]
+            context = (
+                f"merge request classification for commit {sha[:8]} in project {pid}"
+            )
+            try:
+                data = transport.get_paginated(
+                    f"/api/v4/projects/{pid}/repository/commits/"
+                    f"{sha}/merge_requests",
+                    params={"per_page": 100},
+                    context=context,
+                )
+            except GitLabTransportError as error:
+                classification = {
+                    "status": "unavailable",
+                    "reason": "commit classification unavailable",
+                    "description": (
+                        f"Could not verify whether commit {sha[:8]} in "
+                        f"{scope_label} is a generated merge or squash result: "
+                        f"{error}"
+                    ),
+                }
+                classification_cache[key] = classification
+                return classification
+            if not isinstance(data, list):
+                classification = {
+                    "status": "unavailable",
+                    "reason": "malformed classification response",
+                    "description": (
+                        f"Merge request classification for commit {sha[:8]} in "
+                        f"{scope_label} was not a list; generated result status "
+                        "cannot be verified."
+                    ),
+                }
+                classification_cache[key] = classification
+                return classification
+            merge_requests = []
+            malformed = False
+            for item in data:
+                if not isinstance(item, dict):
+                    malformed = True
+                    continue
+                merge_requests.append(item)
+            if malformed:
+                classification = {
+                    "status": "unavailable",
+                    "reason": "malformed classification response",
+                    "description": (
+                        f"Merge request classification for commit {sha[:8]} in "
+                        f"{scope_label} contained a non-object entry; generated "
+                        "result status cannot be verified."
+                    ),
+                }
+                classification_cache[key] = classification
+                return classification
+            generated = False
+            target_branches = set()
+            source_branches = set()
+            field_problems = []
+            for merge_request in merge_requests:
+                for field in ("merge_commit_sha", "squash_commit_sha"):
+                    if field not in merge_request:
+                        field_problems.append(
+                            f"iid {merge_request.get('iid', 'unknown')} is "
+                            f"missing {field}"
+                        )
+                        continue
+                    value = merge_request[field]
+                    if value is None:
+                        continue
+                    if not is_full_commit_id(value):
+                        field_problems.append(
+                            f"iid {merge_request.get('iid', 'unknown')} has "
+                            f"malformed {field}"
+                        )
+                        continue
+                    if value.strip().lower() == sha:
+                        generated = True
+            if field_problems:
+                classification = {
+                    "status": "unavailable",
+                    "reason": "malformed classification response",
+                    "description": (
+                        f"Merge request classification for commit {sha[:8]} in "
+                        f"{scope_label} had missing or malformed merge/squash "
+                        f"fields ({'; '.join(field_problems)}); generated "
+                        "result status cannot be established."
+                    ),
+                }
+                classification_cache[key] = classification
+                return classification
+            for merge_request in merge_requests:
+                source_branch = merge_request.get("source_branch")
+                target_branch = merge_request.get("target_branch")
+                if isinstance(source_branch, str) and source_branch.strip():
+                    source_branches.add(source_branch.strip())
+                if isinstance(target_branch, str) and target_branch.strip():
+                    target_branches.add(target_branch.strip())
+            classification = {
+                "status": "ok",
+                "generated": generated,
+                "source_branches": source_branches,
+                "target_branches": target_branches,
+            }
+            classification_cache[key] = classification
+            return classification
+
+        occurrences = []
+        for push in pushes:
+            if transport.terminal_error is not None:
+                break
+            pid = push["project_id"]
+            if pid not in included_pids:
+                continue
+            path = projects[pid]["path"]
+            branch = push["branch"]
+            event_label = (
+                f"{path}@{branch} event {push['event_id']}"
+                if push.get("event_id") is not None
+                else f"{path}@{branch}"
+            )
+            action = push["action"]
+            action_name = push.get("action_name", "")
+            before, after = push["before"], push["after"]
+            deletion_signal = action in {"removed", "deleted"} or action_name in {
+                "deleted",
+                "removed",
+            }
+            if deletion_signal:
+                contradictory = []
+                insufficient = []
+                if action not in {"removed", "deleted"} or action_name not in {
+                    "deleted",
+                    "removed",
+                }:
+                    contradictory.append(
+                        f"action '{action}' and action_name '{action_name}' do "
+                        "not both establish a deletion"
+                    )
+                if after not in (None, "") and not is_zero_sha(after):
+                    contradictory.append(
+                        "the deletion event reported an after-commit value"
+                    )
+                commit_count = push.get("commit_count")
+                if isinstance(commit_count, int) and not isinstance(commit_count, bool):
+                    if commit_count != 0:
+                        contradictory.append(f"commit_count={commit_count} is not zero")
+                else:
+                    insufficient.append(
+                        "commit_count is missing or is not an integer zero"
+                    )
+                if is_zero_sha(before) or not is_full_commit_id(before):
+                    insufficient.append(
+                        "the previous tip is missing or not a full commit SHA"
+                    )
+                if contradictory or insufficient:
+                    reason = (
+                        "contradictory deletion evidence"
+                        if contradictory
+                        else "insufficient deletion evidence"
+                    )
+                    problems = "; ".join(contradictory + insufficient)
+                    add_gap(
+                        "push evidence",
+                        event_label,
+                        reason,
+                        "Branch deletion metadata could not be verified as a "
+                        f"deletion adding no commits: {problems}.",
+                    )
+                    continue
+                # A consistently confirmed branch deletion adds no commits.
+                continue
+            if is_zero_sha(after):
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "missing after commit",
+                    "The push event has no usable after-commit identifier, so "
+                    "its added commits cannot be verified.",
+                )
+                continue
+            if not is_full_commit_id(after):
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "invalid after commit identifier",
+                    "The push event's after-commit value is not a full "
+                    "40-character SHA, so its added commits cannot be verified.",
+                )
+                continue
+            after = after.lower()
+            if is_zero_sha(before):
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "unverified branch creation",
+                    "The push created or rewrote a branch without a verified "
+                    "base. Merge request membership alone does not establish "
+                    "membership in this observed push.",
+                )
+                continue
+            if not is_full_commit_id(before):
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "invalid before commit identifier",
+                    "The push event's before-commit value is not a full "
+                    "40-character SHA, so its range cannot be verified.",
+                )
+                continue
+            before = before.lower()
+            if before == after:
+                continue
+            if not ensure_range_support(pid, before):
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "push range unverifiable",
+                    "Direct push-range membership cannot be established on "
+                    "this GitLab API/version without diff-producing "
+                    "comparisons; this push remains unresolved.",
+                )
+                continue
+            state, value = read_range(pid, before, after)
+            if state != "ok":
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "unverified push range",
+                    f"Could not read commits added by this push through the "
+                    f"direct revision range ({value}). Merge request "
+                    "membership is not treated as proof of push membership.",
+                )
+                continue
+
+            valid_entries = []
+            for entry in value:
+                if not isinstance(entry, dict):
+                    add_gap(
+                        "push evidence",
+                        event_label,
+                        "malformed commit entry",
+                        f"Commit range response for {path} contained a "
+                        "non-object entry; affected commits could not be "
+                        "verified.",
+                    )
+                    continue
+                raw_id = entry.get("id")
+                if not is_full_commit_id(raw_id):
+                    add_gap(
+                        "push evidence",
+                        event_label,
+                        "invalid full commit identifier",
+                        f"Commit range response for {path} contained an "
+                        "identifier that is not a full 40-character SHA; it "
+                        "was not reported.",
+                    )
+                    continue
+                sha = raw_id.lower()
+                author_email = entry.get("author_email")
+                if not isinstance(author_email, str) or "@" not in author_email.strip():
+                    add_gap(
+                        "push evidence",
+                        event_label,
+                        "missing author identity",
+                        f"Commit {sha[:8]} in {path} lacks a usable author "
+                        "email; authorship could not be verified.",
+                    )
+                    continue
+                raw_parents = entry.get("parent_ids")
+                if not isinstance(raw_parents, list) or not all(
+                    is_full_commit_id(parent_sha) for parent_sha in raw_parents
+                ):
+                    add_gap(
+                        "commit classification",
+                        event_label,
+                        "ambiguous merge parent evidence",
+                        f"Commit {sha[:8]} in {path} lacks valid parent "
+                        "identifiers, so whether it is a generated merge result "
+                        "cannot be verified; it was not reported.",
+                    )
+                    continue
+                valid_entries.append((sha, entry, len(raw_parents) >= 2))
+
+            for sha, entry, is_merge_commit in valid_entries:
+                if transport.terminal_error is not None:
+                    break
+                author_email = entry.get("author_email").strip().lower()
+                if author_email not in allowed_emails:
+                    continue
+                classification = classify_commit(pid, sha, event_label)
+                if classification["status"] != "ok":
+                    add_gap(
+                        "commit classification",
+                        event_label,
+                        classification["reason"],
+                        classification["description"],
+                    )
+                    if transport.terminal_error is not None:
+                        break
+                    continue
+                if classification["generated"]:
+                    continue
+                if is_merge_commit:
+                    continue
+                occurrence_source = "ordinary"
+                if branch in classification["target_branches"]:
+                    occurrence_source = "target"
+                elif branch in classification["source_branches"]:
+                    occurrence_source = "source"
+                occurrences.append(
+                    {
+                        "sha": sha,
+                        "short_sha": (
+                            entry.get("short_id")
+                            if isinstance(entry.get("short_id"), str)
+                            and entry.get("short_id")
+                            else sha[:8]
+                        ),
+                        "author_email": entry.get("author_email").strip(),
+                        "message": str(
+                            entry.get("message") or entry.get("title") or ""
+                        ).strip(),
+                        "web_url": self._commit_url(
+                            instance_url, projects[pid], sha, entry
+                        ),
+                        "project_id": pid,
+                        "repo_name": path,
+                        "branch": branch,
+                        "timestamp": push["timestamp"],
+                        "event_id": push.get("event_id"),
+                        "source": occurrence_source,
+                    }
+                )
+            if transport.terminal_error is not None:
+                break
+
+        # 4. Deduplicate by full commit identifier across the instance.
+        priority = {"target": 0, "ordinary": 1, "source": 2}
+        by_sha = {}
+        for occurrence in occurrences:
+            by_sha.setdefault(occurrence["sha"], []).append(occurrence)
+
+        rows = []
+        for sha, group in by_sha.items():
+            earliest = min(item["timestamp"] for item in group)
+            representative = min(
+                group,
+                key=lambda item: (
+                    priority.get(item["source"], 1),
+                    item["repo_name"].lower(),
+                    item["branch"],
+                    str(item["project_id"]),
+                    item["web_url"],
+                ),
+            )
+            rows.append(
+                {
+                    "sha": sha,
+                    "short_sha": representative["short_sha"],
+                    "repo_name": representative["repo_name"],
+                    "branch": representative["branch"],
+                    "date": earliest.astimezone(datetime.timezone.utc).strftime(
+                        "%Y-%m-%d %H:%M"
+                    ),
+                    "url": representative["web_url"],
+                    "message": representative["message"],
+                    "diff": "",
+                    "detail": (DETAIL_NOT_REQUESTED if not fetch_diffs else "pending"),
+                    "project_id": representative["project_id"],
+                }
+            )
+        rows.sort(key=lambda row: (row["repo_name"], row["date"], row["sha"]))
+
+        if transport.terminal_error is not None:
+            add_gap(
+                "request limit",
+                instance_url,
+                "terminal throttling stop",
+                "No further GitLab requests were issued for this run after a "
+                f"terminal throttle or unhonorably delayed retry: "
+                f"{transport.terminal_error}",
+            )
+
+        # 5. Optional details strictly after commit coverage is determined.
+        detail_state = DETAIL_NOT_REQUESTED
+        if fetch_diffs:
+            detail_state = DETAIL_AVAILABLE
+            for index, row in enumerate(rows):
+                if transport.terminal_error is not None:
+                    for remaining in rows[index:]:
+                        remaining["diff"] = ""
+                        remaining["detail"] = DETAIL_UNAVAILABLE
+                    detail_state = DETAIL_UNAVAILABLE
+                    break
+                try:
+                    diff_entries = transport.get_paginated(
+                        f"/api/v4/projects/{row['project_id']}/repository/commits/"
+                        f"{row['sha']}/diff",
+                        params={"per_page": 100},
+                        context=(
+                            f"diff for commit {row['sha']} in " f"{row['repo_name']}"
+                        ),
+                    )
+                    row["diff"] = format_diff(diff_entries)
+                    row["detail"] = DETAIL_AVAILABLE
+                except GitLabTransportError as error:
+                    row["diff"] = ""
+                    row["detail"] = DETAIL_UNAVAILABLE
+                    detail_state = DETAIL_UNAVAILABLE
+                    print(
+                        f"WARNING: Optional diff unavailable for commit "
+                        f"{row['sha']} in "
+                        f"{redact_secret_text(row['repo_name'], token)}: "
+                        f"{redact_secret_text(error, token)}",
+                        file=sys.stderr,
+                    )
+                    if transport.terminal_error is not None:
+                        for remaining in rows[index + 1 :]:
+                            remaining["diff"] = ""
+                            remaining["detail"] = DETAIL_UNAVAILABLE
+                        break
+
+        status = STATUS_INCOMPLETE if gaps else STATUS_COMPLETE
+        scope_pairs = sorted(
+            f"{projects[pid]['path']}@{branch}"
+            for pid in included_pids
+            for branch in discovered_branches.get(pid, set())
+        )
+        included_projects = sorted(projects[pid]["path"] for pid in included_pids)
+        result = {
+            "status": status,
+            "commits": rows,
+            "gaps": gaps,
+            "detail": detail_state,
+            "period": {
+                "start": period.start_date.isoformat(),
+                "end": period.end_label,
+                "start_at": period.start_at.isoformat(),
+                "end_at": (
+                    period.end_at.isoformat() if period.end_at is not None else None
+                ),
+                "cutoff": (
+                    period.end_at.isoformat()
+                    if period.end_at is not None
+                    else period.cutoff.isoformat()
+                ),
+            },
+            "scope": {
+                "instance": instance_url,
+                "account": user_email,
+                "authors": accepted_authors,
+                "aliases": clean_aliases,
+                "excludes": exclude_prefixes,
+                "projects": included_projects,
+                "pairs": scope_pairs,
+            },
+        }
+        return result
+
+    @staticmethod
+    def _commit_url(instance_url, project, sha, commit):
+        url = commit.get("web_url")
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+        return f"{instance_url}/{project['path']}/-/commit/{urllib.parse.quote(sha)}"
 
 
 class KuperOutput:
     """Output concerns for rendering report and console display."""
 
+    _SLOT_PATTERN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+    def __init__(self, template_dir=None):
+        default_dir = Path(__file__).resolve().parent / "templates"
+        self.template_dir = Path(template_dir) if template_dir else default_dir
+
+    @classmethod
+    def _fill_slots(cls, template, values):
+        """Substitute recognized template slots once, in a single pass."""
+
+        def replace(match):
+            key = match.group(1)
+            if key in values:
+                return values[key]
+            return match.group(0)
+
+        return cls._SLOT_PATTERN.sub(replace, template)
+
     def generate_report(
-        self, commits, report_title, output_filename="commits_report.html"
+        self,
+        commits,
+        report_title,
+        output_filename="commits_report.html",
+        report_meta=None,
+        secret=None,
     ):
         """Generate an HTML report from commits."""
         try:
-            with open("templates/template.html", "r") as main_file:
+            with open(
+                self.template_dir / "template.html", "r", encoding="utf-8"
+            ) as main_file:
                 main_template = main_file.read()
-            with open("templates/commit_template.html", "r") as commit_file:
+            with open(
+                self.template_dir / "commit_template.html", "r", encoding="utf-8"
+            ) as commit_file:
                 commit_template = commit_file.read()
-        except Exception as error:
-            print(f"Error reading templates: {error}")
-            return
+        except (OSError, UnicodeError) as error:
+            raise KuperReportError(
+                f"Could not read report templates: {error}"
+            ) from error
 
         blocks = []
         last_repo = None
@@ -392,29 +1732,145 @@ class KuperOutput:
             if commit["repo_name"] != last_repo:
                 if last_repo:
                     blocks.append("</div>")
-                blocks.append(f"<h2>{commit['repo_name']}</h2><div class='repo-block'>")
+                repo_name = html.escape(
+                    redact_secret_text(str(commit["repo_name"]), secret), quote=True
+                )
+                blocks.append(f"<h2>{repo_name}</h2><div class='repo-block'>")
                 last_repo = commit["repo_name"]
 
-            html = commit_template.replace("{{ commit_url }}", commit["url"])
-            html = html.replace(
-                "{{ commit_message }}", commit["message"].split("\n")[0]
+            parsed_url = urllib.parse.urlparse(str(commit["url"]))
+            commit_url = str(commit["url"])
+            if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+                commit_url = "#"
+
+            detail = commit.get("detail", DETAIL_NOT_REQUESTED)
+            detail_labels = {
+                DETAIL_NOT_REQUESTED: "Diff omitted (report not requested).",
+                DETAIL_AVAILABLE: "Optional diff available in details.",
+                DETAIL_UNAVAILABLE: "Optional diff unavailable for this commit.",
+            }
+            detail_bodies = {
+                DETAIL_NOT_REQUESTED: "Diff omitted (report not requested).",
+                DETAIL_AVAILABLE: str(commit.get("diff") or "No diff returned."),
+                DETAIL_UNAVAILABLE: "Optional diff unavailable for this commit.",
+            }
+            commit_html = self._fill_slots(
+                commit_template,
+                {
+                    "commit_url": html.escape(
+                        redact_secret_text(commit_url, secret), quote=True
+                    ),
+                    "commit_message": html.escape(
+                        redact_secret_text(
+                            str(commit["message"]).split("\n")[0], secret
+                        ),
+                        quote=True,
+                    ),
+                    "diff": html.escape(
+                        redact_secret_text(
+                            str(commit.get("diff") or "Diff not available."), secret
+                        )
+                    ),
+                    "diff_body": html.escape(
+                        redact_secret_text(
+                            detail_bodies.get(
+                                detail,
+                                str(commit.get("diff") or "Diff not available."),
+                            ),
+                            secret,
+                        )
+                    ),
+                    "sha": html.escape(
+                        redact_secret_text(str(commit["short_sha"]), secret),
+                        quote=True,
+                    ),
+                    "branch": html.escape(
+                        redact_secret_text(str(commit["branch"]), secret),
+                        quote=True,
+                    ),
+                    "date": html.escape(
+                        redact_secret_text(str(commit["date"]), secret), quote=True
+                    ),
+                    "detail": html.escape(
+                        redact_secret_text(
+                            detail_labels.get(detail, str(detail)), secret
+                        )
+                    ),
+                },
             )
-            html = html.replace(
-                "{{ diff }}", commit.get("diff") or "Diff not available."
-            )
-            html = html.replace("{{ sha }}", commit["short_sha"])
-            html = html.replace("{{ branch }}", commit["branch"])
-            html = html.replace("{{ date }}", commit["date"])
-            blocks.append(html)
+            blocks.append(commit_html)
 
         if last_repo:
             blocks.append("</div>")
 
-        final_report = main_template.replace(
-            "{{ report_title }}", report_title
-        ).replace("{{ commits }}", "\n".join(blocks))
-        with open(output_filename, "w") as out_file:
-            out_file.write(final_report)
+        meta = {
+            "report_status": "",
+            "report_status_class": "",
+            "report_period": "",
+            "report_scope": "",
+            "report_gaps": "None",
+            "report_detail": "",
+            "report_zero": "",
+            "report_generated": "",
+        }
+        meta.update(report_meta or {})
+        if "report_status_class" not in (report_meta or {}):
+            meta["report_status_class"] = (
+                "alert" if meta.get("report_status") == "incomplete" else "ok"
+            )
+        controls_html = ""
+        if commits:
+            controls_html = (
+                '  <div class="controls">\n'
+                '    <button id="expand-all" type="button">Expand all</button>\n'
+                '    <button id="collapse-all" type="button">Collapse all</button>\n'
+                "  </div>"
+            )
+        values = {
+            "report_title": html.escape(
+                redact_secret_text(report_title, secret), quote=True
+            ),
+            "commits": "\n".join(blocks),
+            "report_controls": controls_html,
+        }
+        for key, value in meta.items():
+            if key not in values:
+                values[key] = html.escape(redact_secret_text(value, secret), quote=True)
+        final_report = self._fill_slots(main_template, values)
+        if (
+            isinstance(secret, str)
+            and is_redactable_secret(secret)
+            and secret in final_report
+        ):
+            raise KuperReportError(
+                _safe_config_message(
+                    _report_conflict_bodies(),
+                    [secret],
+                    prefixes=_REPORT_ERROR_PREFIXES,
+                )
+            )
+        output_path = Path(output_filename).resolve()
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=output_path.parent,
+                prefix=f".{output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as out_file:
+                temporary_path = Path(out_file.name)
+                out_file.write(final_report)
+                out_file.flush()
+                os.fsync(out_file.fileno())
+            os.replace(temporary_path, output_path)
+        except OSError as error:
+            if temporary_path:
+                temporary_path.unlink(missing_ok=True)
+            raise KuperReportError(f"Could not write report: {error}") from error
+
+        return output_path
 
     def print_console_output(self, commits, fetch_diffs=False):
         """Print commits to console."""
@@ -426,7 +1882,7 @@ class KuperOutput:
             if fetch_diffs:
                 print(commit["url"])
             else:
-                message = commit["message"].splitlines()[0]
+                message = commit["message"].splitlines()[0] if commit["message"] else ""
                 print(
                     f"{commit['date']}  |  {commit['short_sha']}  |  "
                     f"{commit['branch']}  |  {commit['url']}  |  '{message}'"

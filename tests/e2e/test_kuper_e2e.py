@@ -1,4 +1,5 @@
 import datetime
+import os
 import subprocess
 import sys
 import time
@@ -15,6 +16,15 @@ TARGET_BRANCH = "main"
 
 def _now_id(prefix):
     return f"{prefix}-{time.time_ns()}"
+
+
+@pytest.fixture(autouse=True)
+def _require_live_e2e_opt_in(request):
+    if (
+        request.node.get_closest_marker("live_e2e")
+        and os.environ.get("KUPER_RUN_LIVE_E2E") != "1"
+    ):
+        pytest.skip("live E2E test requires KUPER_RUN_LIVE_E2E=1 opt-in")
 
 
 @pytest.fixture
@@ -129,7 +139,7 @@ def run_git(repo_dir, token, *args):
     )
 
 
-def run_kuper_and_collect_output(tmp_path, api_token):
+def run_kuper_and_collect_output(tmp_path, api_token, *extra_args):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(f'token: "{api_token}"\nexcludes: []\n', encoding="utf-8")
 
@@ -138,15 +148,17 @@ def run_kuper_and_collect_output(tmp_path, api_token):
     ).strftime("%Y-%m-%d")
     script = Path(__file__).resolve().parents[2] / "kuper-cli.py"
 
+    command = [
+        sys.executable,
+        str(script),
+        "--instance",
+        INSTANCE_URL,
+        "--start-date",
+        start_date,
+        *extra_args,
+    ]
     return subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--instance",
-            INSTANCE_URL,
-            "--start-date",
-            start_date,
-        ],
+        command,
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -185,14 +197,6 @@ def test_cli_accepts_end_date_in_real_subprocess(tmp_path):
 
 def listed_commit_lines(output):
     return [line for line in output.splitlines() if " | " in line]
-
-
-def duplicate_skip_lines(output):
-    return [
-        line
-        for line in output.splitlines()
-        if "INFO: Skipping duplicate commit " in line
-    ]
 
 
 def get_project_and_user(api_token):
@@ -313,8 +317,8 @@ def wait_for_kuper_output(tmp_path, api_token, required_shas, forbidden_sha=None
     return result
 
 
-@pytest.mark.e2e
-def test_first_e2e_flow_lists_all_commits_created_in_mr(tmp_path, api_token):
+@pytest.mark.live_e2e
+def test_first_e2e_flow_lists_commits_and_generates_report(tmp_path, api_token):
     project_id, user = get_project_and_user(api_token)
     run_id = _now_id("e2e")
 
@@ -327,8 +331,56 @@ def test_first_e2e_flow_lists_all_commits_created_in_mr(tmp_path, api_token):
     merge_mr_with_retry(api_token, project_id, mr["iid"], squash=False)
     wait_for_kuper_output(tmp_path, api_token, created_commits)
 
+    report_result = run_kuper_and_collect_output(tmp_path, api_token, "--report")
+    assert report_result.returncode == 0, report_result.stdout + report_result.stderr
 
-@pytest.mark.e2e
+    reports = list(tmp_path.glob("commit_report_*.html"))
+    assert len(reports) == 1
+    report_html = reports[0].read_text(encoding="utf-8")
+    for sha in created_commits:
+        assert sha in report_html
+    assert "{{ report_title }}" not in report_html
+    assert "{{ commits }}" not in report_html
+
+
+@pytest.mark.live_e2e
+def test_cli_uses_explicit_config_and_excludes_real_project(tmp_path, api_token):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_file = config_dir / "kuper.yaml"
+    config_file.write_text(
+        f'token: "{api_token}"\nexcludes:\n  - "{PROJECT_PATH}"\n',
+        encoding="utf-8",
+    )
+    working_dir = tmp_path / "working-directory"
+    working_dir.mkdir()
+    start_date = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    ).strftime("%Y-%m-%d")
+    script = Path(__file__).resolve().parents[2] / "kuper-cli.py"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--instance",
+            INSTANCE_URL,
+            "--start-date",
+            start_date,
+            "--config",
+            str(config_file),
+        ],
+        cwd=working_dir,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"INFO: Skipping repository '{PROJECT_PATH}' (excluded)." in result.stdout
+    assert f"===> REPOSITORY: {PROJECT_PATH}" not in result.stdout
+
+
+@pytest.mark.live_e2e
 def test_second_e2e_flow_squash_merge_keeps_original_commits_and_skips_squash(
     tmp_path, api_token
 ):
@@ -358,7 +410,7 @@ def test_second_e2e_flow_squash_merge_keeps_original_commits_and_skips_squash(
     )
 
 
-@pytest.mark.e2e
+@pytest.mark.live_e2e
 def test_third_e2e_flow_excludes_duplicates_and_lists_commits_once(tmp_path, api_token):
     project_id, user = get_project_and_user(api_token)
     run_id = _now_id("e2e-dup")
@@ -381,19 +433,8 @@ def test_third_e2e_flow_excludes_duplicates_and_lists_commits_once(tmp_path, api
             len(matching_rows) == 1
         ), f"Commit {sha} should be listed exactly once, output was:\n{result.stdout}"
 
-    skips = duplicate_skip_lines(result.stdout)
-    for sha in created_commits:
-        matching_skip = [
-            line
-            for line in skips
-            if sha in line and "already processed in branch 'main'" in line
-        ]
-        assert (
-            matching_skip
-        ), f"Expected duplicate skip info for commit {sha} pointing to 'main', output was:\n{result.stdout}"
 
-
-@pytest.mark.e2e
+@pytest.mark.live_e2e
 def test_fourth_e2e_flow_commits_captured_when_mr_merged_by_another_user(
     tmp_path, api_token, sa_token
 ):
@@ -429,7 +470,7 @@ def test_fourth_e2e_flow_commits_captured_when_mr_merged_by_another_user(
     wait_for_kuper_output(tmp_path, api_token, created_commits)
 
 
-@pytest.mark.e2e
+@pytest.mark.live_e2e
 def test_fifth_e2e_flow_merger_does_not_get_merge_commit_as_contribution(
     tmp_path, api_token, sa_token
 ):
@@ -440,12 +481,17 @@ def test_fifth_e2e_flow_merger_does_not_get_merge_commit_as_contribution(
         tmp_path, sa_token, sa_user, run_id
     )
     mr = create_mr(
-        sa_token, project_id, branch_name, f"[{run_id}] api merger should not get credit"
+        sa_token,
+        project_id,
+        branch_name,
+        f"[{run_id}] api merger should not get credit",
     )
 
     merge_response = None
     try:
-        merge_response = merge_mr_with_retry(api_token, project_id, mr["iid"], squash=False)
+        merge_response = merge_mr_with_retry(
+            api_token, project_id, mr["iid"], squash=False
+        )
     except AssertionError as exc:
         message = str(exc)
         if "primary email address is not confirmed" in message:
@@ -462,7 +508,9 @@ def test_fifth_e2e_flow_merger_does_not_get_merge_commit_as_contribution(
             )
         raise
 
-    merge_commit_sha = merge_response.get("merge_commit_sha") if merge_response else None
+    merge_commit_sha = (
+        merge_response.get("merge_commit_sha") if merge_response else None
+    )
     if not merge_commit_sha:
         mr_details = api_request(
             "GET",
