@@ -2378,6 +2378,39 @@ def _run_cli_script(script, cwd):
     )
 
 
+@pytest.mark.parametrize("token", ["YAML", "Error", "invalid"])
+@pytest.mark.parametrize("bad_value", ["9" * 5000, "9999-99-99"])
+def test_yaml_construction_failure_is_safe_in_real_cli(tmp_path, token, bad_value):
+    (tmp_path / "config.yaml").write_text(
+        f'token: "{token}"\nother: {bad_value}\n', encoding="utf-8"
+    )
+    today = _today_text()
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+from kuper import cli
+
+def forbidden(*args, **kwargs):
+    raise AssertionError('network must not be used')
+
+cli.KuperService.create_transport = forbidden
+sys.argv = ['kuper', '--instance', 'https://gitlab.example', '--start-date',
+            {today!r}, '--end-date', {today!r}, '--report']
+cli.main()
+"""
+    proc = _run_cli_script(script, tmp_path)
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert token not in output
+    assert bad_value not in output
+    assert "Traceback" not in output
+    assert "network must not be used" not in output
+    assert "Report generated:" not in output
+    assert "config" in output or "document" in output or "file" in output
+    assert {p.name for p in tmp_path.iterdir()} == {"config.yaml"}
+
+
 def test_startup_banner_redacts_colliding_credential_in_subprocess(tmp_path):
     token = "KUPer"
     write_config_file(tmp_path / "config.yaml", token)
@@ -4482,3 +4515,800 @@ def test_overflowing_activity_timestamp_cli_reports_incomplete_without_traceback
     assert commit_sha[:8] in html_report
     assert token not in html_report
     assert "No qualifying commits found within the verified scope." not in html_report
+
+
+# --- 005 redaction contract: subprocess stream, exit and writelines boundaries ---
+
+
+def test_redaction_contract_subprocess_text_system_exit_redacted_once(tmp_path):
+    workdir = tmp_path / "contract-text-exit"
+    workdir.mkdir()
+    token = "exit-contract-1101"
+    write_config_file(workdir / "config.yaml", token)
+    today = _today_text()
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+from kuper import cli as kuper_cli
+
+kuper_cli.KuperService.create_transport = lambda self, instance, token: object()
+kuper_cli.KuperService.get_current_user = (
+    lambda self, instance, token, transport=None: {{
+        "email": "dev@example.com",
+        "username": "devuser",
+    }}
+)
+
+
+def _stop(self, *args, **kwargs):
+    raise SystemExit("Error: " + {token!r} + " halted")
+
+
+kuper_cli.KuperService.get_gitlab_commits = _stop
+sys.argv = [
+    "kuper",
+    "--instance",
+    "https://gitlab.example",
+    "--start-date",
+    {today!r},
+    "--end-date",
+    {today!r},
+    "--report",
+]
+kuper_cli.main()
+"""
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert token not in combined
+    assert "Error: *** halted" in proc.stderr
+    assert proc.stderr.count("halted") == 1
+    assert proc.stderr.endswith("\n")
+    assert "Traceback" not in proc.stderr
+    assert "Report generated:" not in combined
+    assert html_reports(workdir) == []
+
+
+def test_redaction_contract_subprocess_alternating_multichunk_split(tmp_path):
+    workdir = tmp_path / "contract-multichunk"
+    workdir.mkdir()
+    token = "contract-multi-1102"
+    write_config_file(workdir / "config.yaml", token)
+    src = Path(__file__).resolve().parents[2] / "src"
+    lines = [
+        f'sys.stdout.write("out-first " + {token[:4]!r})',
+        "sys.stdout.flush()",
+        f"sys.stderr.write({token[4:8]!r})",
+        "sys.stderr.flush()",
+        f'sys.stdout.write({token[8:]!r} + " out-last\\n")',
+        "sys.stdout.flush()",
+    ]
+    script = _split_write_script(src, _today_text(), lines, _complete_empty_result())
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert token not in proc.stdout
+    assert token not in proc.stderr
+    assert token not in combined
+    assert "out-first " in proc.stdout
+    assert "***" in proc.stdout
+    assert "out-last" in proc.stdout
+    assert token[4:8] in proc.stderr
+    assert "Traceback" not in combined
+    assert html_reports(workdir) == []
+
+
+def test_redaction_contract_subprocess_prefix_other_channel_and_completion(tmp_path):
+    workdir = tmp_path / "contract-prefix-route"
+    workdir.mkdir()
+    token = "route-contract-1103"
+    write_config_file(workdir / "config.yaml", token)
+    src = Path(__file__).resolve().parents[2] / "src"
+    lines = [
+        f'sys.stdout.write("out-before " + {token[:6]!r})',
+        "sys.stdout.flush()",
+        'sys.stderr.write("stderr-safe\\n")',
+        "sys.stderr.flush()",
+        f'sys.stdout.write({token[6:]!r} + " out-after\\n")',
+        "sys.stdout.flush()",
+    ]
+    script = _split_write_script(src, _today_text(), lines, _complete_empty_result())
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert token not in combined
+    assert "out-before route-" in proc.stdout
+    assert "***" in proc.stdout
+    assert "out-after" in proc.stdout
+    assert "stderr-safe" in proc.stderr
+    assert "stderr-safe" not in proc.stdout
+    assert "Traceback" not in combined
+    assert html_reports(workdir) == []
+
+
+def test_redaction_contract_subprocess_writelines_and_flush_split(tmp_path):
+    workdir = tmp_path / "contract-writelines"
+    workdir.mkdir()
+    token = "lines-contract-1104"
+    write_config_file(workdir / "config.yaml", token)
+    src = Path(__file__).resolve().parents[2] / "src"
+    lines = [
+        f'sys.stdout.write("pre " + {token[:5]!r})',
+        "sys.stdout.flush()",
+        f"sys.stdout.writelines([{token[5:10]!r}, '', {token[10:]!r} + ' post\\n'])",
+        "sys.stdout.flush()",
+    ]
+    script = _split_write_script(src, _today_text(), lines, _complete_empty_result())
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert token not in combined
+    assert "pre " + token[:5] in proc.stdout
+    assert "post" in proc.stdout
+    assert "***" in proc.stdout
+    assert "Traceback" not in combined
+    assert html_reports(workdir) == []
+
+
+# --- 005 redaction contract: rejected configuration diagnostics ---------------
+
+
+def _rejected_config_script(src, today, extra=""):
+    return f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+{extra}
+from kuper import cli as kuper_cli
+
+
+def _forbidden_transport(self, instance, token):
+    raise AssertionError("transport must not be created before config validation")
+
+
+kuper_cli.KuperService.create_transport = _forbidden_transport
+sys.argv = [
+    "kuper",
+    "--instance",
+    "https://gitlab.example",
+    "--start-date",
+    {today!r},
+    "--end-date",
+    {today!r},
+    "--report",
+]
+kuper_cli.main()
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "contents", "absent", "fragments"),
+    [
+        (
+            "plain_malformed_after",
+            'token: "literal-secret-1901"\n@bad\n',
+            ("literal-secret-1901", "@bad"),
+            ("invalid", "YAML"),
+        ),
+        (
+            "single_quoted_doubled",
+            "'token': 's3cr''et-1902'\nexcludes: [repo\n",
+            ("s3cr''et-1902", "s3cr'et-1902", "repo"),
+            ("invalid", "config"),
+        ),
+        (
+            "escaped_double_key_value",
+            '"tok\\u0065n": "escaped\\u002dsecret-1903"\n: :\n',
+            ("escaped\\u002dsecret-1903", "escaped-secret-1903"),
+            ("invalid",),
+        ),
+        (
+            "literal_block",
+            "token: |\n  block line one 1904\n  block line two 1904\n: :\n",
+            ("block line one 1904", "block line two 1904"),
+            ("invalid",),
+        ),
+        (
+            "folded_block",
+            "token: >\n  folded part one 1905\n  folded part two 1905\n@bad\n",
+            ("folded part one 1905", "folded part two 1905"),
+            ("invalid",),
+        ),
+        (
+            "explicit_anchor_flow",
+            '? token\n: &a "explicit-secret-1906"\nflow: {token: *a, bad: [}\n',
+            ("explicit-secret-1906",),
+            ("YAML",),
+        ),
+        (
+            "duplicate_keys",
+            'token: "dup-secret-1907"\ntoken: "dup-secret-1907"\n: :\n',
+            ("dup-secret-1907",),
+            ("invalid",),
+        ),
+        (
+            "missing_token",
+            "excludes: []\n",
+            (),
+            ("token", "not found"),
+        ),
+        (
+            "blank_token",
+            'token: "   "\n',
+            (),
+            ("non-empty string",),
+        ),
+        (
+            "non_text_token",
+            "token: 12345\n",
+            ("12345",),
+            ("non-empty string",),
+        ),
+        (
+            "valid_token_invalid_excludes",
+            'token: "valid-token-1908"\nexcludes: repo-a\n',
+            ("valid-token-1908", "repo-a"),
+            ("excludes", "must be"),
+        ),
+        (
+            "valid_token_invalid_alias",
+            'token: "valid-token-1909"\nauthor_emails: dev@example.com\n',
+            ("valid-token-1909", "dev@example.com"),
+            ("author_emails", "must be"),
+        ),
+        (
+            "wording_collision",
+            'token: "Error"\nexcludes: repo-a\n',
+            ("Error", "repo-a"),
+            ("must be", "list"),
+        ),
+    ],
+)
+def test_redaction_contract_subprocess_rejected_config_is_safe(
+    tmp_path, name, contents, absent, fragments
+):
+    workdir = tmp_path / name
+    workdir.mkdir()
+    (workdir / "config.yaml").write_text(contents, encoding="utf-8")
+    src = Path(__file__).resolve().parents[2] / "src"
+
+    proc = _run_cli_script(_rejected_config_script(src, _today_text()), workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    for value in absent:
+        assert value not in combined
+    for fragment in fragments:
+        assert fragment in combined
+    assert "Traceback" not in combined
+    assert "AssertionError" not in combined
+    assert "Fetching commits" not in combined
+    assert "commmits" not in combined
+    assert "Report generated:" not in combined
+    assert html_reports(workdir) == []
+    assert list(workdir.glob("*.tmp")) == []
+
+
+def test_redaction_contract_subprocess_config_suppression_keeps_exit_one(tmp_path):
+    workdir = tmp_path / "config-suppressed"
+    workdir.mkdir()
+    token = "suppressed-config-1910"
+    (workdir / "config.yaml").write_text(
+        f'token: "{token}"\nexcludes: repo-a\n', encoding="utf-8"
+    )
+    src = Path(__file__).resolve().parents[2] / "src"
+    extra = (
+        "from kuper import gitlab_activity\n"
+        "gitlab_activity._safe_config_message = "
+        "lambda *args, **kwargs: None\n"
+    )
+    script = _rejected_config_script(src, _today_text(), extra=extra)
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert token not in combined
+    assert "repo-a" not in combined
+    assert "Traceback" not in combined
+    assert "AssertionError" not in combined
+    assert "Report generated:" not in combined
+    assert html_reports(workdir) == []
+    assert list(workdir.glob("*.tmp")) == []
+
+
+# --- 005 redaction contract: report notice and refusal boundaries -------------
+
+
+@pytest.mark.parametrize(
+    ("name", "result", "expected_rc", "expected_status"),
+    [
+        (
+            "verified_match",
+            make_result([make_row(message="Verified report row")]),
+            0,
+            "complete",
+        ),
+        ("verified_zero", make_result([]), 0, "complete"),
+        (
+            "incomplete",
+            make_result(
+                [],
+                status="incomplete",
+                gaps=[
+                    {
+                        "stage": "push evidence",
+                        "scope": "team/repo@main event 1",
+                        "reason": "unverified push range",
+                        "description": "Direct range lookup returned nothing.",
+                    }
+                ],
+            ),
+            1,
+            "incomplete",
+        ),
+    ],
+)
+def test_redaction_contract_subprocess_report_notice_and_outcome(
+    tmp_path, name, result, expected_rc, expected_status
+):
+    workdir = tmp_path / name
+    workdir.mkdir()
+    token = "report-token-2501"
+    write_config_file(workdir / "config.yaml", token)
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = _split_write_script(src, _today_text(), ["pass"], result)
+    script = script.replace(
+        "kuper_cli.main()", 'sys.argv.append("--report")\nkuper_cli.main()'
+    )
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == expected_rc
+    assert token not in combined
+    reports = html_reports(workdir)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert token not in html_report
+    assert header_after_title(html_report) == NOTICE_PL
+    assert html_report.count(NOTICE_PL) == 1
+    summary_marker = html_report.index('class="report-summary')
+    assert html_report.index(NOTICE_PL) < summary_marker
+    assert "<details open" not in html_report
+    assert "<details>" not in html_report[:summary_marker]
+    assert html_report.count("praca twórcza") == NOTICE_PL.count("praca twórcza")
+    assert "creative work" not in html_report.lower()
+    assert f"Coverage status:</strong> {expected_status}" in html_report
+    if expected_status == "incomplete":
+        assert "GAP [push evidence] team/repo@main event 1" in html_report
+    else:
+        assert "GAP [" not in html_report
+
+
+@pytest.mark.parametrize("existing_destination", [False, True])
+def test_redaction_contract_subprocess_report_refusal_leaves_no_new_artifact(
+    tmp_path, existing_destination
+):
+    workdir = tmp_path / f"refusal-{existing_destination}"
+    workdir.mkdir()
+    token = "div"
+    write_config_file(workdir / "config.yaml", token)
+    existing = workdir / "commit_report_devuser_2026-12-22_00-00-00.html"
+    if existing_destination:
+        existing.write_text("PRE-EXISTING", encoding="utf-8")
+    src = Path(__file__).resolve().parents[2] / "src"
+    result = make_result([make_row(message="Plain conflict row")])
+    script = _split_write_script(
+        src,
+        _today_text(),
+        [
+            "pass",
+        ],
+        result,
+    )
+    script = (
+        "import datetime as _dt\n"
+        "class _FixedDateTime(_dt.datetime):\n"
+        "    @classmethod\n"
+        "    def now(cls, tz=None):\n"
+        "        return cls(2026, 12, 22, 0, 0, 0)\n"
+        + script.replace(
+            "from kuper import cli as kuper_cli",
+            "from kuper import cli as kuper_cli\nkuper_cli.datetime.datetime = _FixedDateTime",
+            1,
+        ).replace("kuper_cli.main()", 'sys.argv.append("--report")\nkuper_cli.main()')
+    )
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert token not in combined
+    assert "Report generated:" not in combined
+    assert "Traceback" not in combined
+    assert "credential" in combined or "conflict" in combined
+    assert html_reports(workdir) == ([existing] if existing_destination else [])
+    if existing_destination:
+        assert existing.read_text(encoding="utf-8") == "PRE-EXISTING"
+    assert list(workdir.glob("*.tmp")) == []
+    assert list(workdir.glob(".*.tmp")) == []
+
+
+def test_redaction_contract_subprocess_rendered_refusal_preserves_destination(
+    tmp_path,
+):
+    workdir = tmp_path / "rendered-refusal"
+    workdir.mkdir()
+    templates = workdir / "templates"
+    templates.mkdir()
+    (templates / "template.html").write_text(
+        "<html><body><h1>{{ report_title }}</h1>" "<p>&#115;ecret</p></body></html>",
+        encoding="utf-8",
+    )
+    (templates / "commit_template.html").write_text(
+        "<article>{{ sha }}</article>", encoding="utf-8"
+    )
+    destination = workdir / "report.html"
+    destination.write_text("PRE-EXISTING", encoding="utf-8")
+    template_before = (templates / "template.html").read_text(encoding="utf-8")
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(src)!r})
+from kuper.gitlab_activity import KuperOutput, KuperReportError
+
+output = KuperOutput(template_dir=Path({str(templates)!r}))
+try:
+    output.generate_report([], "Title", {str(destination)!r}, secret="secret")
+except KuperReportError as error:
+    print("REFUSED:" + str(error))
+    sys.exit(3)
+print("WROTE")
+"""
+
+    proc = _run_cli_script(script, workdir)
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 3
+    assert "secret" not in combined
+    assert "REFUSED:" in proc.stdout
+    assert "WROTE" not in combined
+    assert destination.read_text(encoding="utf-8") == "PRE-EXISTING"
+    assert (templates / "template.html").read_text(encoding="utf-8") == template_before
+    assert list(workdir.glob("*.tmp")) == []
+    assert list(workdir.glob(".*.tmp")) == []
+
+
+@pytest.mark.parametrize("scenario", ["network", "json", "pagination"])
+def test_t033_transport_traceback_suppresses_raw_cause(tmp_path, scenario):
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+import requests
+from kuper.gitlab_transport import GitLabTransport
+TOKEN = 'synthetic-t033-secret'
+class Response:
+    status_code = 200
+    headers = {{}}
+    links = {{'next': {{'url': 'http://[' + TOKEN}}}}
+    def json(self):
+        if {scenario!r} == 'json':
+            raise ValueError(TOKEN)
+        return []
+class Client:
+    def get(self, *args, **kwargs):
+        if {scenario!r} == 'network':
+            raise requests.exceptions.ConnectionError(TOKEN)
+        return Response()
+t = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+if {scenario!r} == 'pagination':
+    t.get_paginated('/items', context='items')
+else:
+    t.get_json('/items', context='items')
+"""
+    proc = _run_cli_script(script, tmp_path)
+    assert proc.returncode != 0
+    assert "synthetic-t033-secret" not in proc.stdout + proc.stderr
+    assert "GitLab" in proc.stderr
+
+
+@pytest.mark.parametrize("token", ["project", "GitLabTransportError", "Traceback", "e"])
+def test_t034_guarded_transport_traceback_is_safe_for_complete_stderr(tmp_path, token):
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = tmp_path / "caller.py"
+    script.write_text(
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(src)!r})\n"
+        "from kuper.gitlab_transport import GitLabTransport\n"
+        "class Client:\n"
+        "    def get(self, *args, **kwargs):\n"
+        "        import requests\n"
+        "        raise requests.ConnectionError(os.environ['DUMMY_SECRET'])\n"
+        "t = GitLabTransport('https://gitlab.example', os.environ['DUMMY_SECRET'], http_client=Client())\n"
+        "with t.protected_tracebacks():\n"
+        "    t.get_json('/items', context='project')\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, DUMMY_SECRET=token)
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1
+    assert token not in proc.stdout + proc.stderr
+    assert "Traceback (most recent call last)" not in proc.stderr
+    assert len(proc.stderr.splitlines()) == 1
+    assert proc.stderr
+
+
+@pytest.mark.parametrize(
+    "token", ["RecursionError", "maximum recursion depth exceeded", "Error"]
+)
+def test_t036_yaml_recursion_failure_is_safe_in_real_cli(tmp_path, token):
+    nested = "[" * 5000 + "]" * 5000
+    (tmp_path / "config.yaml").write_text(
+        f'token: "{token}"\ndeep: {nested}\n', encoding="utf-8"
+    )
+    today = _today_text()
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+from kuper import cli
+
+def forbidden(*args, **kwargs):
+    raise AssertionError('network must not be used')
+
+cli.KuperService.create_transport = forbidden
+sys.argv = ['kuper', '--instance', 'https://gitlab.example', '--start-date',
+            {today!r}, '--end-date', {today!r}, '--report']
+cli.main()
+"""
+    proc = _run_cli_script(script, tmp_path)
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert token not in output
+    assert "RecursionError" not in output
+    assert "maximum recursion depth" not in output
+    assert "Traceback" not in output
+    assert "network must not be used" not in output
+    assert "Report generated:" not in output
+    assert "config" in output or "document" in output or "file" in output
+    assert {p.name for p in tmp_path.iterdir()} == {"config.yaml"}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [")\n", "http)\n", "upstream failed (failure kind: http)\n"],
+)
+def test_t037_guard_rejects_boundary_token_in_stderr_payload(tmp_path, token):
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import os, sys
+sys.path.insert(0, {str(src)!r})
+import requests
+from kuper.gitlab_transport import GitLabTransport
+
+TOKEN = os.environ['DUMMY_SECRET']
+
+class Client:
+    def get(self, *args, **kwargs):
+        raise requests.ConnectionError('upstream failed')
+
+t = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+with t.protected_tracebacks():
+    t.get_json('/items', context='project')
+"""
+    env = dict(os.environ, DUMMY_SECRET=token)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert token not in combined
+    assert "Traceback (most recent call last)" not in proc.stderr
+    assert proc.stderr
+    assert "Connection failed" in proc.stderr
+
+
+def test_t037_guard_rejects_boundary_token_across_emissions(tmp_path):
+    token = "http)\nGitLabTransportError"
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import os, sys
+sys.path.insert(0, {str(src)!r})
+import requests
+from kuper.gitlab_transport import GitLabTransport
+
+TOKEN = os.environ['DUMMY_SECRET']
+
+class Client:
+    def get(self, *args, **kwargs):
+        raise requests.ConnectionError('upstream failed')
+
+t = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+for _ in range(2):
+    try:
+        with t.protected_tracebacks():
+            t.get_json('/items', context='project')
+    except SystemExit:
+        pass
+"""
+    env = dict(os.environ, DUMMY_SECRET=token)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert token not in combined
+    assert "http)\nGitLabTransportError" not in proc.stderr
+    assert "Could not fetch" in proc.stderr
+    assert "Connection failed" in proc.stderr
+
+
+def test_t037_guard_withholds_when_no_safe_payload_remains(tmp_path):
+    token = ")\n"
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import os, sys
+sys.path.insert(0, {str(src)!r})
+import requests
+from kuper import gitlab_transport
+from kuper.gitlab_transport import GitLabTransport
+
+gitlab_transport._KIND_FALLBACK_WORDINGS = {{}}
+TOKEN = os.environ['DUMMY_SECRET']
+
+class Client:
+    def get(self, *args, **kwargs):
+        raise requests.ConnectionError('upstream failed')
+
+t = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+with t.protected_tracebacks():
+    t.get_json('/items', context='project')
+"""
+    env = dict(os.environ, DUMMY_SECRET=token)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1
+    assert token not in proc.stdout + proc.stderr
+    assert proc.stderr == ""
+
+
+def test_t038_marker_boundary_split_keeps_trailing_text_on_its_channel(tmp_path):
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import sys
+sys.path.insert(0, {str(src)!r})
+from kuper import cli
+
+with cli._redacted_streams("*["):
+    sys.stdout.write("*")
+    sys.stdout.flush()
+    sys.stdout.write("*[x")
+    sys.stderr.write("*")
+    sys.stderr.flush()
+    sys.stderr.write("*[y")
+"""
+    proc = _run_cli_script(script, tmp_path)
+
+    assert proc.returncode == 0
+    assert proc.stdout == "*REDACTEDx"
+    assert proc.stderr == "*REDACTEDy"
+    assert "*[" not in proc.stdout
+    assert "*[" not in proc.stderr
+
+
+@pytest.mark.parametrize("scenario", ["client", "decoder"])
+@pytest.mark.parametrize("token", ["synthetic-t040-secret", "RuntimeError", "e"])
+def test_t040_guard_reports_unexpected_exceptions_safely(tmp_path, scenario, token):
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import os, sys
+sys.path.insert(0, {str(src)!r})
+from kuper.gitlab_transport import GitLabTransport
+
+TOKEN = os.environ['DUMMY_SECRET']
+
+class Response:
+    status_code = 200
+    headers = {{}}
+    links = {{}}
+    def json(self):
+        raise RuntimeError('unexpected decoder failure ' + TOKEN)
+
+class Client:
+    def get(self, *args, **kwargs):
+        if {scenario!r} == 'client':
+            raise RuntimeError('unexpected client failure ' + TOKEN)
+        return Response()
+
+t = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+with t.protected_tracebacks():
+    t.get_json('/items', context='project')
+"""
+    env = dict(os.environ, DUMMY_SECRET=token)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1
+    assert token not in proc.stdout + proc.stderr
+    assert "Traceback (most recent call last)" not in proc.stderr
+    assert proc.stderr
+
+
+def test_t041_guard_shares_emission_context_across_transports(tmp_path):
+    token = "http)\nGitLabTransportError"
+    src = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import os, sys
+sys.path.insert(0, {str(src)!r})
+import requests
+from kuper.gitlab_transport import GitLabTransport
+
+TOKEN = os.environ['DUMMY_SECRET']
+
+class Client:
+    def get(self, *args, **kwargs):
+        raise requests.ConnectionError('upstream failed')
+
+t1 = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+t2 = GitLabTransport('https://gitlab.example', TOKEN, http_client=Client())
+for transport in (t1, t2):
+    try:
+        with transport.protected_tracebacks():
+            transport.get_json('/items', context='project')
+    except SystemExit:
+        pass
+"""
+    env = dict(os.environ, DUMMY_SECRET=token)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert token not in combined
+    assert "http)\nGitLabTransportError" not in proc.stderr
+    assert "Could not fetch" in proc.stderr
+    assert "Connection failed" in proc.stderr

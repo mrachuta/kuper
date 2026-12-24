@@ -9,6 +9,8 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import warnings
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import NoReturn
 
@@ -17,8 +19,8 @@ import yaml
 from .gitlab_transport import (
     GitLabTransport,
     GitLabTransportError,
-    redact_secret_value,
 )
+from .redaction import is_redactable_secret, ordered_secrets, redact_text
 
 RUNNER = r"""
 ⠀⠀⠀⠀⠀⠀⠀⢀⣀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
@@ -56,32 +58,18 @@ class KuperReportError(RuntimeError):
     """Raised when an HTML report cannot be generated safely."""
 
 
-def is_redactable_secret(secret):
-    """Return whether a credential is nonblank and must be redacted from output.
-
-    Every accepted nonblank credential, including one- and two-character
-    values, is subject to redaction. Wording selection handles collisions with
-    diagnostic text; substitution is the final safety net.
-    """
-    return isinstance(secret, str) and bool(secret.strip())
-
-
 def redact_secret_text(value, secret):
     """Replace occurrences of a configured credential in text output."""
     text = str(value)
-    if is_redactable_secret(secret):
-        text = redact_secret_value(text, secret)
-    return text
+    if not is_redactable_secret(secret):
+        return text
+    redacted = redact_text(text, [secret])
+    return "" if redacted is None else redacted
 
 
 def _redact_config_text(text, secrets):
-    candidates = []
-    for secret in secrets:
-        if is_redactable_secret(secret) and secret not in candidates:
-            candidates.append(secret)
-    for secret in sorted(candidates, key=len, reverse=True):
-        text = redact_secret_value(text, secret)
-    return text
+    redacted = redact_text(str(text), secrets)
+    return "" if redacted is None else redacted
 
 
 def _config_secret_candidates(raw_config):
@@ -93,12 +81,13 @@ def _config_secret_candidates(raw_config):
     where tokenization stops before yielding the value.
     """
     candidates = []
+    block_indicators = {"|", ">", "|-", ">-", "|+", ">+"}
 
     def add(value):
         if (
             isinstance(value, str)
             and value.strip()
-            and value not in {"|", ">", "|-", ">-", "|+", ">+"}
+            and value not in block_indicators
             and value not in candidates
         ):
             candidates.append(value)
@@ -138,22 +127,22 @@ def _config_secret_candidates(raw_config):
         add(value)
 
     patterns = (
-        "(?<![A-Za-z0-9_-])[\"']?token[\"']?\\s*:\\s*[\"']?([^\\s,\"'}\\]#\\n]+)",
-        '(?<![A-Za-z0-9_-])["\']?token["\']?\\s*:\\s*"([^"\\n]*)"',
-        "(?<![A-Za-z0-9_-])[\"']?token[\"']?\\s*:\\s*'([^'\\n]*)'",
+        "(?<![A-Za-z0-9_-])[\"\\']?token[\"\\']?[ \\t]*:[ \\t]*[\"\\']?([^\\s,\"\\'}\\]#\\n]+)",
+        '(?<![A-Za-z0-9_-])["\\\']?token["\\\']?[ \\t]*:[ \\t]*"([^"\\n]*)"',
+        "(?<![A-Za-z0-9_-])[\\\"']?token[\\\"']?[ \\t]*:[ \\t]*'([^'\\n]*)'",
     )
     for pattern in patterns:
         for match in re.finditer(pattern, raw_config):
             add(match.group(1))
     block = re.search(
-        r"^\s*(?:-\s*)?token\s*:\s*[|>][-+]?\s*\n((?:[ \t]+[^\n]*\n?)+)",
+        "^[ \\t]*(?:-[ \\t]*)?token[ \\t]*:[ \\t]*[|>][-+]?[ \\t]*\\n((?:[ \\t]+[^\\n]*\\n?)+)",
         raw_config,
         re.MULTILINE,
     )
     if block:
         for line in block.group(1).splitlines():
             add(line.strip())
-    return sorted(candidates, key=len, reverse=True)
+    return ordered_secrets(candidates)
 
 
 def _decode_quoted_scalar(content, quote):
@@ -165,7 +154,9 @@ def _decode_quoted_scalar(content, quote):
         if isinstance(decoded, str):
             return decoded
         try:
-            return codecs.decode(content, "unicode_escape")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                return codecs.decode(content, "unicode_escape")
         except (UnicodeError, ValueError):
             return content
     return content.replace("''", "'")
@@ -174,6 +165,11 @@ def _decode_quoted_scalar(content, quote):
 def _raw_scalar_values(text):
     """Return raw and decoded scalar candidates following a token key."""
     values = []
+
+    def add(value):
+        if isinstance(value, str) and value not in values:
+            values.append(value)
+
     text = text.lstrip()
     if not text or text[0] in "|>":
         return values
@@ -183,8 +179,8 @@ def _raw_scalar_values(text):
             fragment = match.group(1)
         else:
             fragment = text[1:].split("#", 1)[0].rstrip()
-        values.append(fragment)
-        values.append(_decode_quoted_scalar(fragment, '"'))
+        add(fragment)
+        add(_decode_quoted_scalar(fragment, '"'))
         return values
     if text[0] == "'":
         match = re.match(r"'((?:[^'\n]|'')*)'", text)
@@ -192,12 +188,12 @@ def _raw_scalar_values(text):
             fragment = match.group(1)
         else:
             fragment = text[1:].strip()
-        values.append(fragment)
-        values.append(_decode_quoted_scalar(fragment, "'"))
+        add(fragment)
+        add(_decode_quoted_scalar(fragment, "'"))
         return values
     bare = re.split(r"[\s,}\]#]", text, maxsplit=1)[0]
     if bare:
-        values.append(bare)
+        add(bare)
     return values
 
 
@@ -209,7 +205,7 @@ def _raw_token_key_candidates(raw_config):
         r'(?:"(?P<double>(?:[^"\\\n]|\\.)*)"'
         r"|'(?P<single>(?:[^'\n]|'')*)'"
         r"|(?P<plain>token))"
-        r"\s*:(?P<rest>[^\n]*)"
+        r"[ \t]*:(?P<rest>[^\n]*)"
     )
     for match in pattern.finditer(raw_config):
         if match.group("double") is not None:
@@ -221,7 +217,7 @@ def _raw_token_key_candidates(raw_config):
         if key.strip() != "token":
             continue
         values.extend(_raw_scalar_values(match.group("rest")))
-    return values
+    return ordered_secrets(values)
 
 
 def _raw_document_candidates(raw_config):
@@ -240,7 +236,7 @@ def _raw_document_candidates(raw_config):
     unquoted = re.sub(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\n]|\'\')*\'', " ", raw_config)
     for match in re.finditer(r"[^\s:,{}\[\]#?&*!|>\"']+", unquoted):
         values.append(match.group(0))
-    return values
+    return ordered_secrets(values)
 
 
 _CONFIG_ERROR_PREFIXES = (
@@ -634,9 +630,30 @@ def _with_position(bodies, position):
     return [f"{body}{position}" for body in bodies] + list(bodies)
 
 
+def _parse_position(mark):
+    """Return a safe one-based position suffix when the mark is usable."""
+    if mark is None:
+        return ""
+    line = getattr(mark, "line", None)
+    column = getattr(mark, "column", None)
+    if isinstance(line, bool) or isinstance(column, bool):
+        return ""
+    if not isinstance(line, int) or not isinstance(column, int):
+        return ""
+    if line < 0 or column < 0:
+        return ""
+    return f" (line {line + 1}, column {column + 1})"
+
+
 def _safe_config_message(bodies, secrets, prefixes=_CONFIG_ERROR_PREFIXES):
-    """Pick an actionable diagnostic that does not contain any secret."""
-    active = [secret for secret in secrets if is_redactable_secret(secret)]
+    """Pick an actionable diagnostic verified against every active candidate.
+
+    Returns ``None`` when no controlled wording and no verified substitution
+    remains, so callers suppress the unsafe text while preserving exit 1.
+    """
+    if isinstance(bodies, str):
+        bodies = [bodies]
+    active = ordered_secrets(secrets)
     for prefix in prefixes:
         if any(secret in prefix for secret in active):
             continue
@@ -646,8 +663,87 @@ def _safe_config_message(bodies, secrets, prefixes=_CONFIG_ERROR_PREFIXES):
             message = f"{prefix}: {body}"
             if not any(secret in message for secret in active):
                 return message
-    default = f"{prefixes[0]}: {bodies[0]}"
-    return _redact_config_text(default, secrets)
+    for prefix in prefixes:
+        for body in bodies:
+            candidate = f"{prefix}: {body}"
+            redacted = redact_text(candidate, active)
+            if redacted and not any(secret in redacted for secret in active):
+                return redacted
+    return None
+
+
+class _RenderedHTMLProbe(HTMLParser):
+    """Collect decoded rendered text and attribute values for safety checks."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text_parts = []
+        self.attribute_values = []
+
+    def handle_data(self, data):
+        self.text_parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        for _name, value in attrs:
+            if value is not None:
+                self.attribute_values.append(value)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+
+def _report_contains_secret(source, secret):
+    if not is_redactable_secret(secret):
+        return False
+    if secret in source:
+        return True
+    probe = _RenderedHTMLProbe()
+    try:
+        probe.feed(source)
+        probe.close()
+    except Exception:
+        return True
+    if any(secret in part for part in probe.text_parts):
+        return True
+    if any(secret in value for value in probe.attribute_values):
+        return True
+    return secret in "".join(probe.text_parts)
+
+
+_REPORT_FAILURE_VARIANTS = (
+    "Could not {action}",
+    "Report {action} failed",
+    "Report output failed",
+    "Report error",
+    "Output withheld",
+    "Operation failed",
+    "Output unavailable",
+    "n/a",
+)
+
+
+def _report_failure_message(action, detail, secret):
+    """Return credential-free failure wording for a report read/write error.
+
+    Returns ``""`` when no safe wording remains so the caller can suppress it.
+    """
+    active = is_redactable_secret(secret)
+    clean_detail = str(detail)
+    if active:
+        clean = redact_text(clean_detail, [secret])
+        clean_detail = clean if clean is not None else None
+    candidates = []
+    if clean_detail:
+        candidates.append(f"Could not {action}: {clean_detail}")
+    candidates.extend(
+        variant.format(action=action) for variant in _REPORT_FAILURE_VARIANTS
+    )
+    if not active:
+        return candidates[0]
+    for candidate in candidates:
+        if secret not in candidate:
+            return candidate
+    return ""
 
 
 def normalize_excludes(excludes):
@@ -837,17 +933,15 @@ class KuperService:
 
         def fail(bodies, *secrets) -> NoReturn:
             secrets_list = (*secrets, *candidates)
-            if isinstance(bodies, str):
-                bodies = [bodies]
-            sys.exit(_safe_config_message(bodies, secrets_list))
+            message = _safe_config_message(bodies, secrets_list)
+            if message is None:
+                sys.exit(1)
+            sys.exit(message)
 
         try:
             config = self.yaml_module.safe_load(raw_config)
-        except yaml.YAMLError as error:
-            mark = getattr(error, "problem_mark", None)
-            position = ""
-            if mark is not None:
-                position = f" (line {mark.line + 1}, column {mark.column + 1})"
+        except (yaml.YAMLError, ValueError, OverflowError, RecursionError) as error:
+            position = _parse_position(getattr(error, "problem_mark", None))
             yaml_bodies = [
                 "invalid YAML in config file",
                 "invalid YAML syntax in the selected document",
@@ -883,7 +977,9 @@ class KuperService:
                 "config file does not define the required 'token' setting.",
             ]
             bodies.extend(_missing_token_bodies())
-            print(_safe_config_message(bodies, candidates))
+            message = _safe_config_message(bodies, candidates)
+            if message is not None:
+                print(message)
             sys.exit(1)
 
         token = config["token"]
@@ -1809,9 +1905,8 @@ class KuperOutput:
             ) as commit_file:
                 commit_template = commit_file.read()
         except (OSError, UnicodeError) as error:
-            raise KuperReportError(
-                f"Could not read report templates: {error}"
-            ) from error
+            message = _report_failure_message("read report templates", error, secret)
+            raise KuperReportError(message) from None
 
         blocks = []
         last_repo = None
@@ -1924,18 +2019,13 @@ class KuperOutput:
             if key not in values:
                 values[key] = html.escape(redact_secret_text(value, secret), quote=True)
         final_report = self._fill_slots(main_template, values)
-        if (
-            isinstance(secret, str)
-            and is_redactable_secret(secret)
-            and secret in final_report
-        ):
-            raise KuperReportError(
-                _safe_config_message(
-                    _report_conflict_bodies(),
-                    [secret],
-                    prefixes=_REPORT_ERROR_PREFIXES,
-                )
+        if _report_contains_secret(final_report, secret):
+            message = _safe_config_message(
+                _report_conflict_bodies(),
+                [secret],
+                prefixes=_REPORT_ERROR_PREFIXES,
             )
+            raise KuperReportError("" if message is None else message)
         output_path = Path(output_filename).resolve()
         temporary_path = None
         try:
@@ -1952,10 +2042,11 @@ class KuperOutput:
                 out_file.flush()
                 os.fsync(out_file.fileno())
             os.replace(temporary_path, output_path)
-        except OSError as error:
+        except (OSError, UnicodeError) as error:
             if temporary_path:
                 temporary_path.unlink(missing_ok=True)
-            raise KuperReportError(f"Could not write report: {error}") from error
+            message = _report_failure_message("write report", error, secret)
+            raise KuperReportError(message) from None
 
         return output_path
 

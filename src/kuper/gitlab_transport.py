@@ -7,15 +7,20 @@ and optional diffs alike. Only GET requests are supported.
 """
 
 import collections
+import contextlib
 import datetime
 import email.utils
+import functools
 import math
 import re
+import sys
 import time
 import urllib.parse
 
 import requests
 import requests.adapters
+
+from .redaction import choose_marker, is_redactable_secret, redact_text
 
 RATE_LIMIT_REQUESTS = 3
 RATE_LIMIT_WINDOW_SECONDS = 1.0
@@ -28,63 +33,133 @@ KIND_WRONG_SHAPE = "wrong_shape"
 KIND_CONTINUATION = "continuation"
 KIND_TERMINAL = "terminal"
 
-_REDACTION_MARKERS = (
-    "***",
-    "[REDACTED]",
-    "REDACTED",
-    "###",
-    "HIDDEN",
-    "MASKED",
-    "xxxx",
-    "____",
-    "%%%%",
+_SANITIZED_FALLBACK_MESSAGES = (
+    "details withheld",
+    "reason omitted",
+    "diagnostic suppressed",
+    "message withheld",
+    "n/a",
+    "withheld",
+)
+
+_TERMINAL_STOP_WORDINGS = {
+    "repeated throttle": (
+        (
+            "repeated throttle (throttled again after one retry)",
+            "repeated throttle",
+        ),
+        ("throttled again after one retry", "throttled again after one retry"),
+        (
+            "second consecutive rate limit response",
+            "second consecutive rate limit response",
+        ),
+    ),
+    "unusable retry delay": (
+        ("unusable retry delay", "unusable retry delay"),
+        ("invalid retry-after header", "invalid retry-after header"),
+        ("unreadable throttling wait hint", "unreadable throttling wait hint"),
+    ),
+    "retry delay exceeds cap": (
+        (
+            "retry delay exceeds cap (cannot honor retry delay)",
+            "retry delay exceeds cap",
+        ),
+        (
+            "server wait exceeds the allowed maximum",
+            "server wait exceeds the allowed maximum",
+        ),
+        (
+            "throttle wait longer than the permitted limit",
+            "throttle wait longer than the permitted limit",
+        ),
+    ),
+}
+
+_KIND_FALLBACK_WORDINGS = {
+    KIND_HTTP: (
+        "Connection failed; check the service and try again.",
+        "Remote request failed; inspect connectivity and retry.",
+    ),
+    KIND_INVALID_JSON: (
+        "Invalid response data; check the service response.",
+        "Response decoding failed; inspect the server output.",
+    ),
+    KIND_WRONG_SHAPE: (
+        "Unexpected response structure; check the service response.",
+        "Response format mismatch; inspect server output.",
+    ),
+    KIND_CONTINUATION: (
+        "Unsafe continuation or target; check the server links.",
+        "Paging or destination rejected; inspect the service URL.",
+    ),
+    KIND_TERMINAL: (
+        "Throttling stopped requests; check the service limits.",
+        "Rate limit stopped reads; inspect server delay settings.",
+    ),
+}
+
+_GENERIC_FALLBACK_WORDINGS = (
+    "Unexpected transport failure; details withheld.",
+    "Guarded transport call failed; retry the operation.",
 )
 
 
+def _trailing_token_prefix(text, token):
+    if not is_redactable_secret(token):
+        return ""
+    max_length = min(len(token) - 1, len(text))
+    for length in range(max_length, 0, -1):
+        if token.startswith(text[-length:]):
+            return text[-length:]
+    return ""
+
+
+class _GuardedEmissionContext:
+    """Tail context shared by every guarded direct-transport stderr payload."""
+
+    def __init__(self):
+        self._streams = {}
+        self._order_tail = ""
+
+    def tail_contexts(self, stream):
+        tails = []
+        channel = self._streams.get(stream, "")
+        if channel:
+            tails.append(channel)
+        if self._order_tail and self._order_tail != channel:
+            tails.append(self._order_tail)
+        return tails
+
+    def record(self, stream, payload, token):
+        previous = self._streams.get(stream, "")
+        self._streams[stream] = _trailing_token_prefix(previous + payload, token)
+        self._order_tail = _trailing_token_prefix(self._order_tail + payload, token)
+
+
+_GUARDED_EMISSIONS = _GuardedEmissionContext()
+
+
 def redaction_marker(secret):
-    """Return a marker that does not contain or overlap the credential."""
-    text = str(secret)
-    for marker in _REDACTION_MARKERS:
-        if text in marker:
-            continue
-        if marker == "***" and "*" in text:
-            continue
-        return marker
-    for code in range(0xE000, 0xF900):
-        symbol = chr(code)
-        if symbol not in text:
-            return symbol * 3
-    return "[REDACTED]"
+    """Return a marker that does not contain or overlap the credential.
+
+    Returns ``None`` when no eligible marker exists so callers withhold unsafe
+    output instead of using an unchecked fallback.
+    """
+    return choose_marker([secret])
 
 
 def redact_secret_value(text, secret):
-    """Replace a credential with a marker that cannot overlap it.
+    """Replace a credential with a verified marker that cannot overlap it.
 
-    The default ``***`` marker is skipped whenever the credential contains an
-    asterisk, and every candidate is verified not to recreate the credential
-    after substitution.
+    Nonblank strings are eligible exactly as supplied without trimming or
+    stringifying ineligible inputs. An exhausted replacement withholds the
+    affected text (returns ``""``).
     """
     value = str(text)
-    if not isinstance(secret, str) or not secret.strip():
+    if not is_redactable_secret(secret):
         return value
-    if secret not in value:
-        return value
-    for marker in _REDACTION_MARKERS:
-        if secret in marker:
-            continue
-        if marker == "***" and "*" in secret:
-            continue
-        replaced = value.replace(secret, marker)
-        if secret not in replaced:
-            return replaced
-    for code in range(0xE000, 0xF900):
-        symbol = chr(code)
-        if symbol in secret:
-            continue
-        replaced = value.replace(secret, symbol * 3)
-        if secret not in replaced:
-            return replaced
-    return value.replace(secret, "[REDACTED]")
+    redacted = redact_text(value, [secret])
+    return "" if redacted is None else redacted
 
 
 class GitLabTransportError(RuntimeError):
@@ -97,6 +172,21 @@ class GitLabTransportError(RuntimeError):
 
 class GitLabReadFailure(GitLabTransportError):
     """Typed nonterminal read failure with a safe user-facing diagnostic."""
+
+
+def _protect_diagnostics(method):
+    """Protect the complete error at the public transport boundary."""
+
+    @functools.wraps(method)
+    def protected(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except GitLabTransportError as error:
+            message = self._safe_diagnostic(str(error), error.kind)
+            error_type, kind = type(error), error.kind
+        raise error_type(message, kind=kind) from None
+
+    return protected
 
 
 class RollingRateGate:
@@ -170,11 +260,27 @@ class GitLabTransport:
         """Return the safe cause of the latched terminal stop, if any."""
         return self._terminal_reason
 
-    def _stop_terminal(self, message, reason):
+    def _stop_terminal(self, context, wordings):
+        """Latch a verified terminal stop, preferring token-free wording."""
         if self._terminal_error is None:
+            message, reason = self._choose_terminal_wording(context, wordings)
             self._terminal_error = message
             self._terminal_reason = reason
         raise GitLabTransportError(self._terminal_error, kind=KIND_TERMINAL)
+
+    def _choose_terminal_wording(self, context, wordings):
+        """Return the first wording pair whose reason survives sanitization."""
+        fallback = None
+        for detail, reason in wordings:
+            message = self._safe_diagnostic(
+                f"Could not fetch {context}: {detail}", KIND_TERMINAL
+            )
+            safe_reason = self._safe_diagnostic(reason, KIND_TERMINAL)
+            if fallback is None:
+                fallback = (message, safe_reason)
+            if detail in message and reason in safe_reason:
+                return message, safe_reason
+        return fallback
 
     def _raise_if_terminal(self):
         if self._terminal_error is not None:
@@ -193,14 +299,94 @@ class GitLabTransport:
         if callable(close):
             close()
 
+    @contextlib.contextmanager
+    def protected_tracebacks(self):
+        """Report escaping transport errors without interpreter traceback text.
+
+        Interpreter-rendered tracebacks include frames, source lines and
+        exception names that can contain a configured credential. Direct
+        callers guard transport calls with this context manager so any
+        exception escaping the guarded block is written once to stderr as a
+        credential-safe summary and the process exits with status 1 instead of
+        printing the interpreter traceback. The complete payload, including its
+        terminating newline and the join with every earlier guarded emission on
+        the stream across transports, is verified against the active credential
+        first; a payload that cannot be verified is withheld.
+        """
+        try:
+            yield
+        except Exception as error:
+            stream = sys.stderr
+            payload = self._safe_traceback_payload(error, stream)
+            if payload:
+                stream.write(payload)
+                _GUARDED_EMISSIONS.record(stream, payload, self._token)
+            raise SystemExit(1) from None
+
+    def _safe_traceback_payload(self, error, stream):
+        """Return a verified stderr summary plus newline, or ``""``."""
+        for candidate in self._traceback_payload_candidates(error):
+            payload = candidate if candidate.endswith("\n") else candidate + "\n"
+            if self._traceback_payload_is_safe(stream, payload):
+                return payload
+        return ""
+
+    def _traceback_payload_candidates(self, error):
+        kind = getattr(error, "kind", None)
+        summary = f"{type(error).__name__}: {error}"
+        if kind:
+            summary = f"{summary} (failure kind: {kind})"
+        candidates = []
+        redacted = redact_text(summary, [self._token])
+        if redacted:
+            candidates.append(redacted)
+        if kind:
+            fallback = self._safe_diagnostic(summary, kind)
+            if fallback and fallback not in candidates:
+                candidates.append(fallback)
+            wordings = _KIND_FALLBACK_WORDINGS.get(kind, ())
+        else:
+            wordings = _GENERIC_FALLBACK_WORDINGS
+        for wording in wordings:
+            if wording not in candidates:
+                candidates.append(wording)
+        return candidates
+
+    def _traceback_payload_is_safe(self, stream, payload):
+        if not is_redactable_secret(self._token):
+            return True
+        if self._token in payload:
+            return False
+        return all(
+            self._token not in tail + payload
+            for tail in _GUARDED_EMISSIONS.tail_contexts(stream)
+        )
+
     def _headers(self):
         return {"PRIVATE-TOKEN": self._token}
 
     def _sanitize(self, message):
         text = str(message)
-        if self._token:
-            text = redact_secret_value(text, self._token)
-        return text
+        if not is_redactable_secret(self._token):
+            return text
+        redacted = redact_text(text, [self._token])
+        if redacted is not None:
+            return redacted
+        for candidate in _SANITIZED_FALLBACK_MESSAGES:
+            if self._token not in candidate:
+                return candidate
+        return ""
+
+    def _safe_diagnostic(self, message, kind):
+        """Use a verified reason-specific fallback if redaction is exhausted."""
+        text = str(message)
+        redacted = redact_text(text, [self._token])
+        if redacted is not None:
+            return redacted
+        for candidate in _KIND_FALLBACK_WORDINGS.get(kind, ()):
+            if not is_redactable_secret(self._token) or self._token not in candidate:
+                return candidate
+        return self._sanitize(text)
 
     def _resolve(self, url):
         if url.startswith("http://") or url.startswith("https://"):
@@ -274,7 +460,7 @@ class GitLabTransport:
                 )
             except requests.exceptions.RequestException as error:
                 raise GitLabTransportError(
-                    f"Could not fetch {context}: {self._sanitize(error)}",
+                    f"Could not fetch {context}: {error}",
                     kind=KIND_HTTP,
                 ) from error
             status = getattr(response, "status_code", 200)
@@ -287,31 +473,36 @@ class GitLabTransport:
             if status == 429:
                 if retried:
                     self._stop_terminal(
-                        f"Could not fetch {context}: repeated throttle "
-                        "(throttled again after one retry)",
-                        "repeated throttle",
+                        context,
+                        _TERMINAL_STOP_WORDINGS["repeated throttle"],
                     )
                 headers = getattr(response, "headers", None) or {}
                 delay = self._parse_retry_after(self._retry_after_header(headers))
                 if delay is None:
                     self._stop_terminal(
-                        f"Could not fetch {context}: unusable retry delay",
-                        "unusable retry delay",
+                        context,
+                        _TERMINAL_STOP_WORDINGS["unusable retry delay"],
                     )
                 if delay > self._max_retry_delay:
                     self._stop_terminal(
-                        f"Could not fetch {context}: retry delay exceeds cap "
-                        "(cannot honor retry delay)",
-                        "retry delay exceeds cap",
+                        context,
+                        _TERMINAL_STOP_WORDINGS["retry delay exceeds cap"],
                     )
                 if delay > 0:
                     self._sleeper(delay)
                 retried = True
                 continue
             if status >= 400:
-                raise GitLabTransportError(
-                    f"Could not fetch {context}: HTTP {status}", kind=KIND_HTTP
-                )
+                message = f"Could not fetch {context}: HTTP {status}"
+                safe_message = self._sanitize(message)
+                if safe_message in _SANITIZED_FALLBACK_MESSAGES:
+                    alternative = f"Request failed (status {status}); {safe_message}"
+                    if (
+                        not is_redactable_secret(self._token)
+                        or self._token not in alternative
+                    ):
+                        safe_message = alternative
+                raise GitLabTransportError(safe_message, kind=KIND_HTTP)
             return response
 
     @staticmethod
@@ -620,6 +811,7 @@ class GitLabTransport:
             )
         return value
 
+    @_protect_diagnostics
     def get_json(self, url, params=None, timeout=None, context="GitLab data"):
         self._raise_if_terminal()
         response = self._request(url, params, timeout, context)
@@ -631,6 +823,7 @@ class GitLabTransport:
             )
         return data
 
+    @_protect_diagnostics
     def get_paginated(self, url, params=None, timeout=None, context="GitLab data"):
         """Follow same-origin next links explicitly, detecting cycles."""
         self._raise_if_terminal()

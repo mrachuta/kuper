@@ -18,7 +18,8 @@ from .gitlab_activity import (
     is_redactable_secret,
     redact_secret_text,
 )
-from .gitlab_transport import GitLabTransportError, redaction_marker
+from .gitlab_transport import GitLabTransportError
+from .redaction import choose_marker, redact_text
 
 MAX_LOOKBACK_DAYS = 32
 
@@ -192,6 +193,35 @@ _SAFE_INCOMPLETE_FOOTERS = (
     "Checks failed: required evidence is missing; output is partial.",
     "STATUS-ALERT: output above is partial.",
 )
+_STATUS_DISPLAY_FAILURE_VARIANTS = (
+    "Error: coverage status cannot be displayed safely without exposing the "
+    "configured credential.",
+    "Report status withheld to protect the configured credential.",
+    "Result status suppressed because its wording collides with the configured "
+    "credential.",
+    "STATUS WITHHELD",
+)
+
+
+def _safe_cli_message(variants, secret):
+    """Return the first wording that contains no eligible secret, else None."""
+    if not is_redactable_secret(secret):
+        return variants[0] if variants else None
+    for message in variants:
+        if secret not in message:
+            return message
+    return None
+
+
+class _GuardedExit(SystemExit):
+    """Numeric exit status carrying only the already-written safe message."""
+
+    def __init__(self, safe_message):
+        super().__init__(1)
+        self._safe_message = safe_message
+
+    def __str__(self):
+        return self._safe_message
 
 
 def _display_status(status, secret):
@@ -249,6 +279,7 @@ class _StreamRedactionState:
     def __init__(self, secret):
         self._secret = secret
         self._tails = {}
+        self._global_tail = ""
 
     def _record(self, stream, text):
         if not text:
@@ -256,19 +287,39 @@ class _StreamRedactionState:
         stream.write(text)
         previous = self._tails.get(stream, "")
         self._tails[stream] = _trailing_secret_prefix(previous + text, self._secret)
+        self._global_tail = _trailing_secret_prefix(
+            self._global_tail + text, self._secret
+        )
 
-    def _crossing_consume(self, text):
-        for tail in self._tails.values():
-            if not tail:
-                continue
+    def _tail_contexts(self, stream):
+        tails = []
+        channel = self._tails.get(stream, "")
+        if channel:
+            tails.append(channel)
+        if self._global_tail and self._global_tail != channel:
+            tails.append(self._global_tail)
+        return tails
+
+    def _crossing_consume(self, stream, text):
+        consume = 0
+        for tail in self._tail_contexts(stream):
             combined = tail + text
             start = combined.find(self._secret)
             while start != -1:
                 end = start + len(self._secret)
                 if start < len(tail) < end:
-                    return end - len(tail)
+                    consume = max(consume, end - len(tail))
                 start = combined.find(self._secret, start + 1)
-        return 0
+        return consume
+
+    def _crossing_marker(self, stream):
+        def accepts(marker):
+            return all(
+                self._secret not in tail + marker
+                for tail in self._tail_contexts(stream)
+            )
+
+        return choose_marker([self._secret], accepts)
 
     def write(self, stream, text):
         if not isinstance(text, str):
@@ -277,17 +328,37 @@ class _StreamRedactionState:
             return 0
         remaining = text
         while remaining:
-            consume = self._crossing_consume(remaining)
+            consume = self._crossing_consume(stream, remaining)
             if not consume:
                 break
-            self._record(stream, redaction_marker(self._secret))
+            marker = self._crossing_marker(stream)
+            if marker is not None:
+                self._record(stream, marker)
             remaining = remaining[consume:]
         if remaining:
-            self._record(stream, redact_secret_text(remaining, self._secret))
+            redacted = redact_text(
+                remaining,
+                [self._secret],
+                accepts=self._remainder_accepts(stream),
+            )
+            if redacted is not None:
+                self._record(stream, redacted)
         return len(text)
+
+    def _remainder_accepts(self, stream):
+        def accepts(_marker, proposed):
+            return not any(
+                self._secret in tail + proposed for tail in self._tail_contexts(stream)
+            )
+
+        return accepts
 
     def finalize(self):
         self._tails.clear()
+        self._global_tail = ""
+
+    def close_channel(self, stream):
+        self._tails.pop(stream, None)
 
 
 class _RedactingTextStream:
@@ -315,7 +386,7 @@ class _RedactingTextStream:
         return self._stream.flush()
 
     def close(self):
-        self._state.finalize()
+        self._state.close_channel(self._stream)
         close = getattr(self._stream, "close", None)
         if callable(close):
             return close()
@@ -373,9 +444,14 @@ def main():
         except SystemExit as error:
             if error.code is None or isinstance(error.code, int):
                 raise
-            raise SystemExit(redact_secret_text(error.code, token)) from None
+            message = error.code if isinstance(error.code, str) else str(error.code)
+            stored = redact_secret_text(message, token)
+            if stored:
+                text = stored if stored.endswith("\n") else stored + "\n"
+                sys.stderr.write(text)
+            raise _GuardedExit(stored) from None
         except Exception:  # pragma: no cover - exercised by subprocess test
-            sys.stderr.write(redact_secret_text(traceback.format_exc(), token))
+            sys.stderr.write(traceback.format_exc())
             sys.exit(1)
 
 
@@ -414,7 +490,7 @@ def _run(args, service, output, period, config):
             period=period,
         )
     except (KuperAPIError, GitLabTransportError, PeriodError) as error:
-        sys.exit(f"Error: {redact_secret_text(error, token)}")
+        sys.exit(f"Error: {error}")
 
     if not isinstance(result, dict):
         result = {}
@@ -431,13 +507,10 @@ def _run(args, service, output, period, config):
     if display_status is None or (
         status == STATUS_INCOMPLETE and incomplete_footer is None
     ):
-        sys.exit(
-            redact_secret_text(
-                "Error: coverage status cannot be displayed safely without "
-                "exposing the configured credential.",
-                token,
-            )
-        )
+        message = _safe_cli_message(_STATUS_DISPLAY_FAILURE_VARIANTS, token)
+        if message is None:
+            sys.exit(1)
+        sys.exit(message)
     print(f"Report period: {display_period}")
     print(f"Report scope: {scope_summary}")
     print(f"Coverage status: {display_status}")
@@ -488,7 +561,10 @@ def _run(args, service, output, period, config):
                 secret=token,
             )
         except KuperReportError as error:
-            sys.exit(f"Error: {redact_secret_text(error, token)}")
+            detail = str(error)
+            if not detail:
+                sys.exit(1)
+            sys.exit(f"Error: {detail}")
         print(f"\nReport generated: {redact_secret_text(report_path, token)}")
 
     if status == STATUS_INCOMPLETE:

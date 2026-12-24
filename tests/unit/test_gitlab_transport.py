@@ -1518,3 +1518,270 @@ def test_t040_anchor_percent_encoded_unreserved_query(query, accepted):
             )
         assert exc.value.kind == "continuation"
         assert len(client.calls) == 1
+
+
+# --- 005 redaction contract: transport sanitization and exhaustion ----------
+
+
+@pytest.mark.parametrize("token", [None, "", "   ", 123])
+def test_sanitize_ineligible_token_passthrough_unchanged(token):
+    transport = GitLabTransport("https://gitlab.example", token)
+    assert transport._sanitize("keep token text") == "keep token text"
+
+
+@pytest.mark.parametrize("token", ["*", "**", "***", "*a*"])
+def test_sanitize_marker_overlap_uses_safe_marker(token):
+    transport = GitLabTransport("https://gitlab.example", token)
+    result = transport._sanitize("HTTP " + token + " failure")
+    assert token not in result
+    assert "*" not in result
+    assert "[REDACTED]" in result
+
+
+def test_sanitize_repeated_and_short_tokens():
+    transport = GitLabTransport("https://gitlab.example", "synthetic-transport-token")
+    repeated = transport._sanitize(
+        "failed synthetic-transport-token and synthetic-transport-token"
+    )
+    assert "synthetic-transport-token" not in repeated
+    assert repeated.count("***") == 2
+
+    short = GitLabTransport("https://gitlab.example", "ab")
+    assert short._sanitize("ab AB ab") == "*** AB ***"
+    one = GitLabTransport("https://gitlab.example", "e")
+    assert "e" not in one._sanitize("even e")
+
+
+def test_sanitize_exhaustion_emits_fixed_credential_free_wording(monkeypatch):
+    from kuper import redaction
+
+    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
+    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
+    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    token = "exhaust-token-1301"
+    transport = GitLabTransport("https://gitlab.example", token)
+
+    result = transport._sanitize("failed " + token + " details")
+
+    assert token not in result
+    assert result == "details withheld"
+
+
+def test_request_failure_sanitizes_credential_and_keeps_kind(monkeypatch):
+    class FailingClient:
+        def get(self, *args, **kwargs):
+            raise requests.exceptions.ConnectionError(
+                "upstream echoed " + "transport-token-1302" + " details"
+            )
+
+    token = "transport-token-1302"
+    transport = GitLabTransport(
+        "https://gitlab.example", token, http_client=FailingClient()
+    )
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_json("/api/v4/user")
+    message = str(exc.value)
+    assert token not in message
+    assert "upstream echoed *** details" in message
+    assert exc.value.kind == "http"
+
+    from kuper import redaction
+
+    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
+    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
+    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    transport2 = GitLabTransport(
+        "https://gitlab.example", token, http_client=FailingClient()
+    )
+    with pytest.raises(GitLabTransportError) as exc:
+        transport2.get_json("/api/v4/user")
+    message = str(exc.value)
+    assert token not in message
+    assert "Connection failed" in message
+    assert "check" in message
+    assert exc.value.kind == "http"
+
+
+def test_sanitize_fallback_exhaustion_whites_out(monkeypatch):
+    from kuper import gitlab_transport, redaction
+
+    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
+    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
+    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    monkeypatch.setattr(
+        gitlab_transport, "_SANITIZED_FALLBACK_MESSAGES", ("token-only",)
+    )
+    transport = GitLabTransport("https://gitlab.example", "token")
+
+    assert transport._sanitize("failed token details") == ""
+
+
+@pytest.mark.parametrize("token", ["HTTP", "project", "s3cr3t", "e", "**"])
+@pytest.mark.parametrize(
+    "scenario,kind",
+    [
+        ("http", "http"),
+        ("redirect", "continuation"),
+        ("origin", "continuation"),
+        ("json", "invalid_json"),
+        ("shape", "wrong_shape"),
+        ("pagination", "continuation"),
+        ("terminal", "terminal"),
+        ("network", "http"),
+    ],
+)
+def test_t033_complete_transport_diagnostics_are_redacted(token, scenario, kind):
+    class Client:
+        def get(self, *args, **kwargs):
+            if scenario == "network":
+                raise requests.exceptions.ConnectionError(f"upstream {token} {token}")
+            if scenario == "json":
+                return DecodeErrorResponse(token)
+            if scenario == "http":
+                return FakeResponse({}, status_code=500)
+            if scenario == "redirect":
+                return FakeResponse({}, status_code=302)
+            if scenario == "terminal":
+                return FakeResponse({}, status_code=429)
+            if scenario == "pagination":
+                return FakeResponse([], links={"next": {"url": "?page=zero"}})
+            return FakeResponse([])
+
+    transport = GitLabTransport("https://gitlab.example", token, http_client=Client())
+    with pytest.raises(GitLabTransportError) as caught:
+        if scenario == "origin":
+            transport.get_json("https://evil.example/", context=f"project {token}")
+        elif scenario == "pagination":
+            transport.get_paginated("/items", context=f"project {token}")
+        else:
+            transport.get_json("/items", context=f"project {token}")
+    assert caught.value.kind == kind
+    assert token not in str(caught.value)
+    assert str(caught.value)
+    if scenario == "terminal":
+        assert token not in transport.terminal_error
+        assert token not in transport.terminal_reason
+        with pytest.raises(GitLabTransportError) as repeated:
+            transport.get_json("/items")
+        assert str(repeated.value) == str(caught.value)
+
+
+def test_t033_transport_marker_exhaustion_withholds_full_message(monkeypatch):
+    from kuper import redaction
+
+    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
+    monkeypatch.setattr(redaction, "PRIVATE_USE_END", redaction.PRIVATE_USE_START)
+    transport = GitLabTransport(
+        "https://gitlab.example",
+        "HTTP",
+        http_client=type(
+            "Client", (), {"get": lambda *a, **k: FakeResponse({}, status_code=500)}
+        )(),
+    )
+    with pytest.raises(GitLabTransportError) as caught:
+        transport.get_json("/items", context="project")
+    assert caught.value.kind == "http"
+    assert "HTTP" not in str(caught.value)
+    assert "500" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "scenario, token, clue",
+    [
+        ("network", "network", "connection"),
+        ("json", "JSON", "response"),
+        ("shape", "object", "response"),
+        ("pagination", "pagination", "continuation"),
+        ("origin", "origin", "target"),
+        ("terminal", "retry", "throttl"),
+    ],
+)
+def test_t033_exhaustion_preserves_actionable_reason(
+    monkeypatch, scenario, token, clue
+):
+    from kuper import redaction
+
+    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
+    monkeypatch.setattr(redaction, "PRIVATE_USE_END", redaction.PRIVATE_USE_START)
+
+    class Client:
+        def get(self, *args, **kwargs):
+            if scenario == "network":
+                raise requests.exceptions.ConnectionError("network")
+            if scenario == "json":
+                return DecodeErrorResponse("unsafe parser text")
+            if scenario == "terminal":
+                return FakeResponse({}, status_code=429)
+            if scenario == "pagination":
+                return FakeResponse([], links={"next": {"url": "?page=zero"}})
+            return FakeResponse([])
+
+    transport = GitLabTransport("https://gitlab.example", token, http_client=Client())
+    with pytest.raises(GitLabTransportError) as caught:
+        if scenario == "origin":
+            transport.get_json("https://evil.example/", context=token)
+        elif scenario == "pagination":
+            transport.get_paginated("/items", context=token)
+        else:
+            transport.get_json("/items", context=token)
+    message = str(caught.value)
+    assert token not in message
+    assert clue in message.lower()
+    assert "check" in message.lower()
+
+
+@pytest.mark.parametrize(
+    "scenario, token, clue",
+    [
+        ("unusable", "unusable retry delay", "retry-after"),
+        ("unusable", "retry delay", "retry-after"),
+        ("unusable", "retry", "wait"),
+        ("unusable", "delay", "retry-after"),
+        ("cap", "retry delay exceeds cap", "maximum"),
+        ("cap", "cap", "maximum"),
+        ("cap", "retry", "maximum"),
+        ("cap", "exceeds", "limit"),
+        ("cap", "delay", "maximum"),
+        ("repeated", "repeated throttle", "throttled again"),
+        ("repeated", "repeated", "throttled again"),
+        ("repeated", "throttle", "rate limit"),
+        ("repeated", "retry", "rate limit"),
+    ],
+)
+def test_t035_terminal_reason_wording_survives_collisions(scenario, token, clue):
+    clock = FakeClock()
+    if scenario == "unusable":
+        responses = [FakeResponse({}, status_code=429)]
+    elif scenario == "cap":
+        responses = [FakeResponse({}, status_code=429, headers={"Retry-After": "9999"})]
+    else:
+        responses = [
+            FakeResponse({}, status_code=429, headers={"Retry-After": "2"}),
+            FakeResponse({}, status_code=429, headers={"Retry-After": "5"}),
+        ]
+    transport = GitLabTransport(
+        "https://gitlab.example",
+        token,
+        http_client=type(
+            "Client", (), {"get": lambda *args, **kwargs: responses.pop(0)}
+        )(),
+        clock=clock.monotonic,
+        sleeper=clock.sleep,
+    )
+
+    with pytest.raises(GitLabTransportError) as caught:
+        transport.get_json("/items", context="project")
+
+    message = str(caught.value)
+    reason = transport.terminal_reason
+    assert caught.value.kind == "terminal"
+    assert token not in message
+    assert token not in transport.terminal_error
+    assert token not in reason
+    assert clue in message.lower()
+    assert clue in reason.lower()
+    assert transport.terminal_error == message
+    with pytest.raises(GitLabTransportError) as latched:
+        transport.get_json("/items", context="project")
+    assert str(latched.value) == message
+    assert latched.value.kind == "terminal"
