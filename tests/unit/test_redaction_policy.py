@@ -1,6 +1,7 @@
 """Unit regressions for the shared credential redaction policy (FR-001/FR-002)."""
 
 import pytest
+from support import patch_redaction_markers
 
 from kuper import redaction
 from kuper.gitlab_activity import _redact_config_text, redact_secret_text
@@ -46,26 +47,20 @@ def test_first_eligible_named_marker_and_star_skip():
 
 
 def test_marker_skips_marker_containing_protected_value(monkeypatch):
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ("AA", "BB"))
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch, named=("AA", "BB"))
 
     assert redaction.redact_text("x A y", ["A"]) == "x BB y"
 
 
 def test_context_boundary_recreation_is_rejected(monkeypatch):
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ("Z", "Y"))
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch, named=("Z", "Y"))
 
     # Replacing "Zb" with "Z" leaves the trailing "b", recreating "Zb".
     assert redaction.redact_text("Zbb", ["Zb"]) == "Yb"
 
 
 def test_private_use_fallback_ascending_skips_active_characters(monkeypatch):
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE004)
+    patch_redaction_markers(monkeypatch, private_end=0xE004)
 
     token = chr(0xE000) + chr(0xE001) + "tok"
     expected = chr(0xE002) * 3
@@ -74,9 +69,7 @@ def test_private_use_fallback_ascending_skips_active_characters(monkeypatch):
 
 
 def test_exhaustion_is_distinct_from_noop_and_withholds(monkeypatch):
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
 
     assert redaction.redact_text("safe", ["tok"]) == "safe"
     assert redaction.redact_text("tok value", ["tok"]) is None
@@ -87,9 +80,7 @@ def test_exhaustion_is_distinct_from_noop_and_withholds(monkeypatch):
 
 
 def test_multiple_active_candidates_are_all_replaced_and_verified(monkeypatch):
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ("Z",))
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch, named=("Z",))
 
     # Longest candidate first ("Za"), then the pre-existing "a" is replaced.
     assert redaction.redact_text("aZa", ["a", "Za"]) == "ZZ"
@@ -110,9 +101,7 @@ def test_marker_candidates_empty_and_choose_marker_acceptance(monkeypatch):
 
 
 def test_context_rejects_marker_introducing_other_active_value(monkeypatch):
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ("Z",))
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch, named=("Z",))
 
     # Replacing "ab" with "Z" in "abq" would introduce the active "Zq".
     assert redaction.redact_text("abq", ["ab", "Zq"]) is None

@@ -186,8 +186,9 @@ def test_main_routes_unexpected_exception_traceback_through_guard(
     assert captured.err.count("RuntimeError: boom") == 1
 
 
-def test_main_status_wording_exhaustion_exits_without_unsafe_wording(
-    monkeypatch, tmp_path, capsys
+@pytest.mark.parametrize("suppress", [False, True])
+def test_main_status_wording_failure_exits_safely(
+    monkeypatch, tmp_path, capsys, suppress
 ):
     token = "S"
     result = dict(EMPTY_COMPLETE_RESULT)
@@ -198,6 +199,10 @@ def test_main_status_wording_exhaustion_exits_without_unsafe_wording(
         token,
         lambda self, *args, **kwargs: result,
     )
+    if suppress:
+        monkeypatch.setattr(
+            kuper_cli, "_safe_cli_message", lambda *args, **kwargs: None
+        )
 
     with pytest.raises(SystemExit) as exc:
         kuper_cli.main()
@@ -205,8 +210,11 @@ def test_main_status_wording_exhaustion_exits_without_unsafe_wording(
     assert exc.value.code == 1
     captured = capsys.readouterr()
     assert token not in captured.out + captured.err
-    assert "coverage status cannot be displayed safely" in captured.err.lower()
-    assert "Traceback" not in captured.err
+    if suppress:
+        assert captured.err == ""
+    else:
+        assert "coverage status cannot be displayed safely" in captured.err.lower()
+    assert "Traceback" not in captured.out + captured.err
     assert token not in str(exc.value)
 
 
@@ -222,23 +230,6 @@ def test_main_normalizes_non_mapping_result(monkeypatch, tmp_path, capsys):
     combined = captured.out + captured.err
     assert token not in combined
     assert "Report incomplete" in combined or "Coverage status: incomplete" in combined
-
-
-def test_main_status_wording_suppression_exits_one(monkeypatch, tmp_path, capsys):
-    token = "S"
-    result = dict(EMPTY_COMPLETE_RESULT)
-    result.update({"status": "STATUS", "gaps": []})
-    _install_cli(monkeypatch, tmp_path, token, lambda self, *args, **kwargs: result)
-    monkeypatch.setattr(kuper_cli, "_safe_cli_message", lambda *args, **kwargs: None)
-
-    with pytest.raises(SystemExit) as exc:
-        kuper_cli.main()
-
-    assert exc.value.code == 1
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert token not in captured.out + captured.err
-    assert "Traceback" not in captured.out + captured.err
 
 
 def test_main_report_error_with_empty_detail_exits_silently(
@@ -285,3 +276,14 @@ def test_main_string_exit_withheld_when_redaction_stored_empty(
     assert captured.err == ""
     assert token not in captured.out + captured.err
     assert str(exc.value) == ""
+
+
+# --- Legacy filename helper (moved from test_kuper_unit) ---
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("normal-user", "normal-user"), ("../../bad user", "bad_user"), ("...", "user")],
+)
+def test_safe_filename_component(value, expected):
+    assert kuper_cli.safe_filename_component(value) == expected

@@ -604,9 +604,16 @@ def test_invalid_branch_event_does_not_hide_independently_verified_sibling():
 # --- 004 convergence T029: malformed explicit next entries mean incomplete --
 
 
-def test_malformed_explicit_events_next_entry_is_incomplete_not_verified_empty():
+@pytest.mark.parametrize(
+    "links, fragment",
+    [
+        ({"next": None}, "malformed"),
+        ({"next": {"url": "/api/v4/events?page=" + "9" * 5000}}, "page position"),
+    ],
+)
+def test_malformed_or_oversized_events_continuation_is_incomplete(links, fragment):
     gitlab = FakeGitLab()
-    gitlab.sequences["/api/v4/events"] = [FakeResponse([], links={"next": None})]
+    gitlab.sequences["/api/v4/events"] = [FakeResponse([], links=links)]
 
     result = run_collect(gitlab)
 
@@ -617,31 +624,7 @@ def test_malformed_explicit_events_next_entry_is_incomplete_not_verified_empty()
     )
     assert gap["stage"] == "activity"
     assert gap["scope"] == "https://gitlab.example events"
-    assert "malformed" in gap["description"]
-    assert gitlab.paths() == ["/api/v4/events"]
-
-
-# --- 004 convergence T033: oversized numeric pagination positions ------------
-
-
-def test_oversized_events_page_position_is_activity_unavailable_no_further_reads():
-    huge_page = "9" * 5000
-    gitlab = FakeGitLab()
-    gitlab.sequences["/api/v4/events"] = [
-        FakeResponse(
-            [],
-            links={"next": {"url": f"/api/v4/events?page={huge_page}"}},
-        )
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    gap = next(
-        gap for gap in result["gaps"] if gap["reason"] == "push activity unavailable"
-    )
-    assert "page position" in gap["description"]
+    assert fragment in gap["description"]
     assert len(gitlab.calls) == 1
     assert gitlab.paths() == ["/api/v4/events"]
 

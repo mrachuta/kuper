@@ -155,7 +155,8 @@ def test_creation_without_verified_base_is_gap_and_does_not_scan_ancestry():
     assert not any("/repository/commits" in path for path in gitlab.paths())
 
 
-def test_confirmed_branch_deletion_adds_no_commits_and_no_gap():
+@pytest.mark.parametrize("after", [ZERO, None])
+def test_confirmed_branch_deletion_adds_no_commits_and_no_gap(after):
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     gitlab.events.append(
@@ -163,7 +164,7 @@ def test_confirmed_branch_deletion_adds_no_commits_and_no_gap():
             1,
             "feature/old",
             A,
-            ZERO,
+            after,
             "2026-12-22T09:00:00Z",
             action="removed",
             event_id=6,
@@ -177,6 +178,7 @@ def test_confirmed_branch_deletion_adds_no_commits_and_no_gap():
     assert result["commits"] == []
     assert result["gaps"] == []
     assert result["scope"]["pairs"] == ["team/repo@feature/old"]
+    assert gitlab.range_calls == []
 
 
 def test_rewrite_and_contradictory_range_metadata_are_gaps():
@@ -667,46 +669,30 @@ def test_collector_reports_effective_omitted_cutoff_and_all_accepted_authors():
     assert result["scope"]["aliases"] == ["alias@work.example"]
 
 
-def test_confirmed_branch_deletion_with_missing_after_and_zero_count_adds_nothing():
+@pytest.mark.parametrize(
+    "after,count,action_name",
+    [
+        (B, 0, None),
+        (ZERO, 2, None),
+        (ZERO, 0, "pushed to"),
+    ],
+)
+def test_contradictory_deletion_evidence_is_scoped_gap(after, count, action_name):
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(
-            1,
-            "feature/old",
-            A,
-            None,
-            "2026-12-22T09:00:00Z",
-            action="removed",
-            event_id=7,
-            commit_count=0,
-        )
+    event = make_push_event(
+        1,
+        "feature/old",
+        A,
+        after,
+        "2026-12-22T09:00:00Z",
+        action="removed",
+        event_id=8,
+        commit_count=count,
     )
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "complete"
-    assert result["commits"] == []
-    assert result["gaps"] == []
-    assert result["scope"]["pairs"] == ["team/repo@feature/old"]
-    assert gitlab.range_calls == []
-
-
-def test_deletion_with_after_commit_reference_is_contradictory_gap():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(
-            1,
-            "feature/old",
-            A,
-            B,
-            "2026-12-22T09:00:00Z",
-            action="removed",
-            event_id=8,
-            commit_count=0,
-        )
-    )
+    if action_name is not None:
+        event["action_name"] = action_name
+    gitlab.events.append(event)
 
     result = run_collect(gitlab)
 
@@ -717,58 +703,6 @@ def test_deletion_with_after_commit_reference_is_contradictory_gap():
         and gap["reason"] == "contradictory deletion evidence"
         and "event 8" in gap["scope"]
         for gap in result["gaps"]
-    )
-    assert gitlab.range_calls == []
-
-
-def test_deletion_with_nonzero_commit_count_is_contradictory_gap():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(
-            1,
-            "feature/old",
-            A,
-            ZERO,
-            "2026-12-22T09:00:00Z",
-            action="removed",
-            event_id=9,
-            commit_count=2,
-        )
-    )
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    assert any(
-        gap["reason"] == "contradictory deletion evidence" for gap in result["gaps"]
-    )
-    assert gitlab.range_calls == []
-
-
-def test_deletion_with_conflicting_action_and_action_name_is_contradictory_gap():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    event = make_push_event(
-        1,
-        "feature/old",
-        A,
-        ZERO,
-        "2026-12-22T09:00:00Z",
-        action="removed",
-        event_id=10,
-        commit_count=0,
-    )
-    event["action_name"] = "pushed to"
-    gitlab.events.append(event)
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    assert any(
-        gap["reason"] == "contradictory deletion evidence" for gap in result["gaps"]
     )
     assert gitlab.range_calls == []
 
@@ -1368,326 +1302,228 @@ def test_oversized_range_page_position_is_unverified_not_verified_empty():
     assert len(gitlab.calls) == 4
 
 
-# --- 004 convergence T035: multi-valued Link rel relation tokens ------------
+# --- 004 convergence T035-T039: Link semantics across probe and range -------
 
 
-def test_real_response_multivalued_link_probe_follows_to_nonempty_later_page():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    probe_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, A)] = [
-        make_real_response(
-            [],
-            link_header=f'<{probe_path}?page=2>; rel="next last"',
-        ),
-        make_real_response([make_commit(sha("9"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    capability = [
-        gap
-        for gap in result["gaps"]
-        if gap["stage"] == "push evidence"
-        and gap["reason"] == "push range API unsupported"
-    ]
-    assert len(capability) == 1
-    assert capability[0]["scope"] == "push range capability"
-    assert "push range unverifiable" in {gap["reason"] for gap in result["gaps"]}
-    assert range_calls(gitlab) == []
-    assert len(probe_calls(gitlab)) == 2
-
-
-def test_real_response_multivalued_link_range_follows_to_nonempty_later_page():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    range_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, B)] = [
-        make_real_response(
-            [],
-            link_header=f'<{range_path}?page=2>; rel="next last"',
-        ),
-        make_real_response([make_commit(sha("1"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "complete"
-    assert result["gaps"] == []
-    assert [row["sha"] for row in result["commits"]] == [sha("1")]
-    assert len(range_calls(gitlab)) == 2
-    assert len(probe_calls(gitlab)) == 1
-
-
-# --- 004 convergence T036: ambiguous duplicate next Link relations ----------
-
-
-def test_real_response_duplicate_next_relations_keep_probe_unavailable():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    probe_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, A)] = [
-        make_real_response(
-            [],
-            link_header=(
-                f'<{probe_path}?page=2>; rel="next", '
-                f'<{probe_path}?page=3>; rel="next"'
-            ),
-        ),
-        make_real_response([make_commit(sha("9"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    reasons = {gap["reason"] for gap in result["gaps"]}
-    assert "push range API unavailable" in reasons
-    assert "push range API unsupported" not in reasons
-    unavailable = next(
-        gap for gap in result["gaps"] if gap["reason"] == "push range API unavailable"
-    )
-    assert "ambiguous" in unavailable["description"]
-    assert range_calls(gitlab) == []
-    assert len(probe_calls(gitlab)) == 1
-    assert len(gitlab.calls) == 3
-
-
-def test_real_response_duplicate_next_relations_leave_range_unverified():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    range_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, B)] = [
-        make_real_response(
-            [],
-            link_header=(
-                f'<{range_path}?page=2>; rel="next", '
-                f'<{range_path}?page=3>; rel="next"'
-            ),
-        ),
-        make_real_response([make_commit(sha("1"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    gap = next(
-        gap for gap in result["gaps"] if gap["reason"] == "unverified push range"
-    )
-    assert gap["scope"] == "team/repo@main event 1"
-    assert "ambiguous" in gap["description"]
-    assert len(range_calls(gitlab)) == 1
-    assert len(probe_calls(gitlab)) == 1
-    assert len(gitlab.calls) == 4
-
-
-# --- 004 convergence T037: quoted semicolons in raw Link parameters ---------
-
-
-def test_real_response_quoted_semicolon_link_probe_follows_to_later_page():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    probe_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, A)] = [
-        make_real_response(
-            [],
-            link_header=(f'<{probe_path}?page=2>; title="a;b"; rel="next last"'),
-        ),
-        make_real_response([make_commit(sha("9"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    capability = [
-        gap
-        for gap in result["gaps"]
-        if gap["stage"] == "push evidence"
-        and gap["reason"] == "push range API unsupported"
-    ]
-    assert len(capability) == 1
-    assert capability[0]["scope"] == "push range capability"
-    assert range_calls(gitlab) == []
-    assert len(probe_calls(gitlab)) == 2
-
-
-def test_real_response_quoted_semicolon_link_range_follows_to_later_page():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    range_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, B)] = [
-        make_real_response(
-            [],
-            link_header=f'<{range_path}?page=2>; title="a;b"; rel="next"',
-        ),
-        make_real_response([make_commit(sha("1"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "complete"
-    assert result["gaps"] == []
-    assert [row["sha"] for row in result["commits"]] == [sha("1")]
-    assert len(range_calls(gitlab)) == 2
-    assert len(probe_calls(gitlab)) == 1
-
-
-def test_real_response_malformed_quoted_link_range_is_unverified():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    range_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, B)] = [
-        make_real_response(
-            [],
-            link_header=(f'<{range_path}?page=2>; title="unterminated; rel=next'),
-        ),
-        make_real_response([make_commit(sha("1"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    gap = next(
-        gap for gap in result["gaps"] if gap["reason"] == "unverified push range"
-    )
-    assert gap["scope"] == "team/repo@main event 1"
-    assert "malformed" in gap["description"]
-    assert len(range_calls(gitlab)) == 1
-    assert len(probe_calls(gitlab)) == 1
-    assert len(gitlab.calls) == 4
-
-
-# --- 004 convergence T038: Link anchor context overrides --------------------
-
-
-def test_real_response_anchor_override_keeps_probe_unavailable():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    probe_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, A)] = [
-        make_real_response(
-            [],
-            link_header=(
-                f'<{probe_path}?page=2>; rel="next"; '
-                'anchor="https://gitlab.example/unrelated/context"'
-            ),
-        ),
-        make_real_response([make_commit(sha("9"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    reasons = {gap["reason"] for gap in result["gaps"]}
-    assert "push range API unavailable" in reasons
-    assert "push range API unsupported" not in reasons
-    unavailable = next(
-        gap for gap in result["gaps"] if gap["reason"] == "push range API unavailable"
-    )
-    assert "anchor" in unavailable["description"]
-    assert range_calls(gitlab) == []
-    assert len(probe_calls(gitlab)) == 1
-    assert len(gitlab.calls) == 3
-
-
-def test_real_response_anchor_override_leaves_range_unverified():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    range_path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, B)] = [
-        make_real_response(
-            [],
-            link_header=(
-                f'<{range_path}?page=2>; rel="next"; '
-                'anchor="https://evil.example/api/v4/projects/1/repository/commits"'
-            ),
-        ),
-        make_real_response([make_commit(sha("1"))]),
-    ]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    gap = next(
-        gap for gap in result["gaps"] if gap["reason"] == "unverified push range"
-    )
-    assert gap["scope"] == "team/repo@main event 1"
-    assert "anchor" in gap["description"]
-    assert len(range_calls(gitlab)) == 1
-    assert len(probe_calls(gitlab)) == 1
-    assert len(gitlab.calls) == 4
-
-
-def test_t039_anchor_without_probe_query_cannot_verify_probe():
+@pytest.mark.parametrize("kind", ["probe", "range"])
+def test_real_response_multivalued_link_follows_to_nonempty_later_page(kind):
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     gitlab.events.append(
         make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
     )
     path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, A)] = [
-        make_real_response(
-            [], link_header=f'<{path}?page=2>; rel="next"; anchor="{path}"'
-        ),
-        make_real_response([make_commit(sha("9"))]),
-    ]
+    header = f'<{path}?page=2>; rel="next last"'
+    if kind == "probe":
+        gitlab.add_range(1, A, B, [make_commit(sha("1"))])
+        gitlab.range_sequences[("1", A, A)] = [
+            make_real_response([], link_header=header),
+            make_real_response([make_commit(sha("9"))]),
+        ]
+    else:
+        gitlab.range_sequences[("1", A, B)] = [
+            make_real_response([], link_header=header),
+            make_real_response([make_commit(sha("1"))]),
+        ]
+
     result = run_collect(gitlab)
-    assert result["status"] == "incomplete"
-    assert result["commits"] == []
-    assert "push range API unavailable" in {gap["reason"] for gap in result["gaps"]}
-    assert len(probe_calls(gitlab)) == 1
-    assert range_calls(gitlab) == []
+
+    if kind == "probe":
+        assert result["status"] == "incomplete"
+        assert result["commits"] == []
+        capability = [
+            gap
+            for gap in result["gaps"]
+            if gap["stage"] == "push evidence"
+            and gap["reason"] == "push range API unsupported"
+        ]
+        assert len(capability) == 1
+        assert capability[0]["scope"] == "push range capability"
+        assert "push range unverifiable" in {gap["reason"] for gap in result["gaps"]}
+        assert range_calls(gitlab) == []
+        assert len(probe_calls(gitlab)) == 2
+    else:
+        assert result["status"] == "complete"
+        assert result["gaps"] == []
+        assert [row["sha"] for row in result["commits"]] == [sha("1")]
+        assert len(range_calls(gitlab)) == 2
+        assert len(probe_calls(gitlab)) == 1
 
 
-def test_t039_anchor_without_range_query_cannot_verify_range():
+@pytest.mark.parametrize("kind", ["probe", "range"])
+def test_real_response_duplicate_next_relations_are_ambiguous(kind):
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     gitlab.events.append(
         make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
     )
     path = "/api/v4/projects/1/repository/commits"
-    gitlab.range_sequences[("1", A, B)] = [
+    header = f'<{path}?page=2>; rel="next", ' f'<{path}?page=3>; rel="next"'
+    key = ("1", A, A) if kind == "probe" else ("1", A, B)
+    page = make_real_response([], link_header=header)
+    gitlab.range_sequences[key] = [
+        page,
+        make_real_response([make_commit(sha("9" if kind == "probe" else "1"))]),
+    ]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    if kind == "probe":
+        reasons = {gap["reason"] for gap in result["gaps"]}
+        assert "push range API unavailable" in reasons
+        assert "push range API unsupported" not in reasons
+        unavailable = next(
+            gap
+            for gap in result["gaps"]
+            if gap["reason"] == "push range API unavailable"
+        )
+        assert "ambiguous" in unavailable["description"]
+        assert range_calls(gitlab) == []
+        assert len(probe_calls(gitlab)) == 1
+        assert len(gitlab.calls) == 3
+    else:
+        gap = next(
+            gap for gap in result["gaps"] if gap["reason"] == "unverified push range"
+        )
+        assert gap["scope"] == "team/repo@main event 1"
+        assert "ambiguous" in gap["description"]
+        assert len(range_calls(gitlab)) == 1
+        assert len(probe_calls(gitlab)) == 1
+        assert len(gitlab.calls) == 4
+
+
+@pytest.mark.parametrize(
+    "kind,header",
+    [
+        ("probe", None),
+        ("range", None),
+        ("range", "malformed"),
+    ],
+)
+def test_real_response_quoted_semicolon_link_handling(kind, header):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    path = "/api/v4/projects/1/repository/commits"
+    if kind == "probe":
+        link_header = f'<{path}?page=2>; title="a;b"; rel="next last"'
+    elif header == "malformed":
+        link_header = f'<{path}?page=2>; title="unterminated; rel=next'
+    else:
+        link_header = f'<{path}?page=2>; title="a;b"; rel="next"'
+    key = ("1", A, A) if kind == "probe" else ("1", A, B)
+    gitlab.range_sequences[key] = [
+        make_real_response([], link_header=link_header),
+        make_real_response([make_commit(sha("9" if kind == "probe" else "1"))]),
+    ]
+
+    result = run_collect(gitlab)
+
+    if kind == "probe":
+        assert result["status"] == "incomplete"
+        assert result["commits"] == []
+        capability = [
+            gap
+            for gap in result["gaps"]
+            if gap["stage"] == "push evidence"
+            and gap["reason"] == "push range API unsupported"
+        ]
+        assert len(capability) == 1
+        assert capability[0]["scope"] == "push range capability"
+        assert range_calls(gitlab) == []
+        assert len(probe_calls(gitlab)) == 2
+    elif header == "malformed":
+        assert result["status"] == "incomplete"
+        assert result["commits"] == []
+        gap = next(
+            gap for gap in result["gaps"] if gap["reason"] == "unverified push range"
+        )
+        assert gap["scope"] == "team/repo@main event 1"
+        assert "malformed" in gap["description"]
+        assert len(range_calls(gitlab)) == 1
+        assert len(probe_calls(gitlab)) == 1
+        assert len(gitlab.calls) == 4
+    else:
+        assert result["status"] == "complete"
+        assert result["gaps"] == []
+        assert [row["sha"] for row in result["commits"]] == [sha("1")]
+        assert len(range_calls(gitlab)) == 2
+        assert len(probe_calls(gitlab)) == 1
+
+
+@pytest.mark.parametrize("kind", ["probe", "range"])
+def test_real_response_anchor_override_fails_evidence(kind):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    path = "/api/v4/projects/1/repository/commits"
+    anchor = (
+        "https://gitlab.example/unrelated/context"
+        if kind == "probe"
+        else "https://evil.example/api/v4/projects/1/repository/commits"
+    )
+    header = f'<{path}?page=2>; rel="next"; anchor="{anchor}"'
+    key = ("1", A, A) if kind == "probe" else ("1", A, B)
+    gitlab.range_sequences[key] = [
+        make_real_response([], link_header=header),
+        make_real_response([make_commit(sha("9" if kind == "probe" else "1"))]),
+    ]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    if kind == "probe":
+        reasons = {gap["reason"] for gap in result["gaps"]}
+        assert "push range API unavailable" in reasons
+        assert "push range API unsupported" not in reasons
+        unavailable = next(
+            gap
+            for gap in result["gaps"]
+            if gap["reason"] == "push range API unavailable"
+        )
+        assert "anchor" in unavailable["description"]
+        assert range_calls(gitlab) == []
+        assert len(probe_calls(gitlab)) == 1
+        assert len(gitlab.calls) == 3
+    else:
+        gap = next(
+            gap for gap in result["gaps"] if gap["reason"] == "unverified push range"
+        )
+        assert gap["scope"] == "team/repo@main event 1"
+        assert "anchor" in gap["description"]
+        assert len(range_calls(gitlab)) == 1
+        assert len(probe_calls(gitlab)) == 1
+        assert len(gitlab.calls) == 4
+
+
+@pytest.mark.parametrize("kind", ["probe", "range"])
+def test_t039_anchor_without_query_cannot_verify(kind):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    path = "/api/v4/projects/1/repository/commits"
+    key = ("1", A, A) if kind == "probe" else ("1", A, B)
+    gitlab.range_sequences[key] = [
         make_real_response(
             [], link_header=f'<{path}?page=2>; rel="next"; anchor="{path}"'
         ),
-        make_real_response([make_commit(sha("1"))]),
+        make_real_response([make_commit(sha("9" if kind == "probe" else "1"))]),
     ]
     result = run_collect(gitlab)
     assert result["status"] == "incomplete"
     assert result["commits"] == []
-    assert "unverified push range" in {gap["reason"] for gap in result["gaps"]}
-    assert len(range_calls(gitlab)) == 1
+    expected = (
+        "push range API unavailable" if kind == "probe" else "unverified push range"
+    )
+    assert expected in {gap["reason"] for gap in result["gaps"]}
+    assert len(probe_calls(gitlab)) == 1
+    assert len(range_calls(gitlab)) == (0 if kind == "probe" else 1)

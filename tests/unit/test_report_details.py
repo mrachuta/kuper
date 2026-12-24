@@ -2,51 +2,16 @@ import datetime
 
 from support import (
     DecodeErrorResponse,
+    FakeClock,
     FakeGitLab,
+    FakeResponse,
+    RecordingClient,
+    make_commit,
+    make_push_event,
+    run_collect,
 )
-from support import FakeResponse as SupportFakeResponse
-from support import make_commit, make_push_event, run_collect
 
 from kuper import gitlab_activity as kuper
-
-
-class FakeClock:
-    def __init__(self, start=10.0):
-        self.now = start
-        self.sleeps = []
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-
-class FakeResponse:
-    def __init__(self, payload=None, status_code=200, links=None):
-        self.payload = payload if payload is not None else []
-        self.status_code = status_code
-        self.links = links or {}
-        self.headers = {}
-
-    def json(self):
-        return self.payload
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-
-class FakeClient:
-    def __init__(self, handler, clock):
-        self.handler = handler
-        self.clock = clock
-        self.calls = []
-
-    def get(self, url, headers=None, params=None, timeout=None, allow_redirects=True):
-        self.calls.append({"url": url, "params": params, "at": self.clock.monotonic()})
-        return self.handler(url, params)
 
 
 def make_fixture(clock, diff_handler=None):
@@ -74,7 +39,7 @@ def make_fixture(clock, diff_handler=None):
         },
     }
 
-    def handler(url, params):
+    def handler(url, params, calls):
         path = url.split("gitlab.example", 1)[1].split("?", 1)[0]
         if path == "/api/v4/events":
             return FakeResponse([event])
@@ -110,7 +75,7 @@ def make_fixture(clock, diff_handler=None):
             )
         raise AssertionError(f"Unexpected URL: {url}")
 
-    client = FakeClient(handler, clock)
+    client = RecordingClient(handler, clock)
     service = kuper.KuperService(
         http_client=client, clock=clock.monotonic, sleeper=clock.sleep
     )
@@ -221,9 +186,7 @@ def _two_commit_gitlab():
 
 
 def _terminal_detail_response():
-    return SupportFakeResponse(
-        {"message": "too many requests"}, status_code=429, headers={}
-    )
+    return FakeResponse({"message": "too many requests"}, status_code=429, headers={})
 
 
 def test_terminal_throttle_in_optional_diff_marks_remaining_unavailable_cleanly():
@@ -277,7 +240,7 @@ def test_optional_diff_terminal_throttle_leaves_existing_incomplete_result_uncha
 def test_nonterminal_diff_decode_failure_permits_later_diff_and_keeps_rows():
     gitlab, first_sha, second_sha = _two_commit_gitlab()
     gitlab.diffs[("1", first_sha)] = DecodeErrorResponse()
-    gitlab.diffs[("1", second_sha)] = SupportFakeResponse(
+    gitlab.diffs[("1", second_sha)] = FakeResponse(
         [
             {
                 "old_path": "b.py",

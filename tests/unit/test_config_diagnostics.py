@@ -1,6 +1,7 @@
 """Unit regressions for rejected-configuration candidate recovery (FR-006)."""
 
 import pytest
+from support import patch_redaction_markers
 
 from kuper import gitlab_activity as activity
 from kuper import redaction
@@ -163,9 +164,7 @@ def test_safe_config_message_checks_prefix_body_and_separator_boundaries():
 def test_safe_config_message_suppresses_when_substitution_exhausted(monkeypatch):
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
 
     assert (
         activity._safe_config_message(["TOKEN body"], ["TOKEN"], prefixes=("Error",))
@@ -301,3 +300,118 @@ def test_parse_position_negative_mark_is_positionless(tmp_path):
 
 def test_raw_scalar_values_empty_bare_value():
     assert activity._raw_scalar_values(",x") == []
+
+
+# --- Legacy config loader contract (moved from test_kuper_unit) ---
+
+
+def test_get_config_reads_token_and_excludes(tmp_path):
+    service = activity.KuperService()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        'token: "abc123"\nexcludes:\n  - group/repo\nauthor_emails:\n  - dev@alias.example\n',
+        encoding="utf-8",
+    )
+
+    config = service.get_config(str(config_path))
+
+    assert config["token"] == "abc123"
+    assert config["excludes"] == ["group/repo"]
+    assert config["author_emails"] == ["dev@alias.example"]
+
+
+def test_get_config_exits_when_file_missing(tmp_path, capsys):
+    service = activity.KuperService()
+    missing_path = tmp_path / "missing.yaml"
+
+    with pytest.raises(SystemExit) as exc:
+        service.get_config(str(missing_path))
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert f"Error: Config file not found at '{missing_path}'" in captured.out
+
+
+def test_get_config_exits_when_token_missing(tmp_path, capsys):
+    service = activity.KuperService()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("excludes: []\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        service.get_config(str(config_path))
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert "Error: 'token' not found in config file." in captured.out
+
+
+def test_get_config_exits_cleanly_on_invalid_yaml(tmp_path):
+    service = activity.KuperService()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text('token: "abc123"\nexcludes: [repo-a\n', encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="invalid YAML"):
+        service.get_config(str(config_path))
+
+
+def test_get_config_invalid_yaml_does_not_echo_source(tmp_path):
+    service = activity.KuperService()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text('token: "secret-token-yaml-123"\n: :\n', encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        service.get_config(str(config_path))
+
+    message = str(exc.value)
+    assert "Error: invalid YAML in config file" in message
+    assert "secret-token-yaml-123" not in message
+    assert "token: " not in message
+    assert ": :" not in message
+    assert "***" not in message
+
+
+def test_get_config_exits_cleanly_when_file_is_empty(tmp_path):
+    service = activity.KuperService()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="must contain a YAML mapping"):
+        service.get_config(str(config_path))
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ('token: ""\n', "non-empty string"),
+        ("token: 123\n", "non-empty string"),
+        ("token: valid\nexcludes: repo-a\n", "list of strings"),
+        ("token: valid\nexcludes: [repo-a, 123]\n", "list of strings"),
+        ("token: valid\nauthor_emails: dev@example.com\n", "list of strings"),
+    ],
+)
+def test_get_config_rejects_invalid_value_types(tmp_path, contents, message):
+    service = activity.KuperService()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(SystemExit, match=message):
+        service.get_config(str(config_path))
+
+
+@pytest.mark.parametrize("bad_value", ["[" * 5000 + "]" * 5000, "9999-99-99"])
+def test_get_config_recursion_and_overflow_diagnostics_are_safe(
+    tmp_path, capsys, bad_value
+):
+    token = "yaml-regex-secret-1999"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(f'token: "{token}"\nother: {bad_value}\n', encoding="utf-8")
+    service = activity.KuperService()
+
+    with pytest.raises(SystemExit) as exc:
+        service.get_config(str(config_path))
+
+    captured = capsys.readouterr()
+    combined = str(exc.value) + captured.out + captured.err
+    assert token not in combined
+    assert "Traceback" not in combined
+    assert "config" in combined or "document" in combined or "file" in combined

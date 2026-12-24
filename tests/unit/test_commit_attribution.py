@@ -822,20 +822,23 @@ def test_malformed_mr_field_diagnostics_do_not_echo_untrusted_iid(mutation):
 # --- 004 convergence T031: interior refs branch hints ------------------------
 
 
-def test_interior_refs_target_hint_is_recognized_while_nested_refs_is_ignored():
+@pytest.mark.parametrize(
+    "case, expected_repo, expected_branch",
+    [
+        ("interior", "team/repo", "feature/refs/x"),
+        ("nested", "aaa/repo", "other"),
+    ],
+)
+def test_interior_refs_target_hint_is_recognized_while_nested_refs_is_ignored(
+    case, expected_repo, expected_branch
+):
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     gitlab.add_project(2, "aaa/repo")
     commit_sha = sha("1")
+    source_branch = "feature/refs/x" if case == "interior" else "main"
     gitlab.events.append(
-        make_push_event(
-            1,
-            "feature/refs/x",
-            A,
-            B,
-            "2026-12-22T09:00:00Z",
-            event_id=1,
-        )
+        make_push_event(1, source_branch, A, B, "2026-12-22T09:00:00Z", event_id=1)
     )
     gitlab.events.append(
         make_push_event(
@@ -849,14 +852,20 @@ def test_interior_refs_target_hint_is_recognized_while_nested_refs_is_ignored():
     )
     gitlab.add_range(1, A, B, [make_commit(commit_sha)])
     gitlab.add_range(2, sha("3"), sha("4"), [make_commit(commit_sha)])
-    gitlab.commit_mrs[("1", commit_sha)] = [
-        _classification_mr(
-            iid=20,
-            source_branch="refs/heads/refs/x",
-            target_branch="refs/heads/feature/refs/x",
-        )
-    ]
-    gitlab.commit_mrs[("2", commit_sha)] = [_classification_mr(iid=21)]
+    if case == "interior":
+        gitlab.commit_mrs[("1", commit_sha)] = [
+            _classification_mr(
+                iid=20,
+                source_branch="refs/heads/refs/x",
+                target_branch="refs/heads/feature/refs/x",
+            )
+        ]
+        gitlab.commit_mrs[("2", commit_sha)] = [_classification_mr(iid=21)]
+    else:
+        gitlab.commit_mrs[("1", commit_sha)] = [
+            _classification_mr(iid=22, target_branch="refs/heads/refs/x")
+        ]
+        gitlab.commit_mrs[("2", commit_sha)] = [_classification_mr(iid=23)]
 
     result = run_collect(gitlab)
 
@@ -865,44 +874,8 @@ def test_interior_refs_target_hint_is_recognized_while_nested_refs_is_ignored():
     assert len(result["commits"]) == 1
     row = result["commits"][0]
     assert row["sha"] == commit_sha
-    assert row["repo_name"] == "team/repo"
-    assert row["branch"] == "feature/refs/x"
-
-
-def test_nested_refs_target_hint_is_rejected_without_a_gap():
-    gitlab = FakeGitLab()
-    gitlab.add_project(1, "team/repo")
-    gitlab.add_project(2, "aaa/repo")
-    commit_sha = sha("1")
-    gitlab.events.append(
-        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
-    )
-    gitlab.events.append(
-        make_push_event(
-            2,
-            "other",
-            sha("3"),
-            sha("4"),
-            "2026-12-22T10:00:00Z",
-            event_id=2,
-        )
-    )
-    gitlab.add_range(1, A, B, [make_commit(commit_sha)])
-    gitlab.add_range(2, sha("3"), sha("4"), [make_commit(commit_sha)])
-    gitlab.commit_mrs[("1", commit_sha)] = [
-        _classification_mr(iid=22, target_branch="refs/heads/refs/x")
-    ]
-    gitlab.commit_mrs[("2", commit_sha)] = [_classification_mr(iid=23)]
-
-    result = run_collect(gitlab)
-
-    assert result["status"] == "complete"
-    assert result["gaps"] == []
-    assert len(result["commits"]) == 1
-    row = result["commits"][0]
-    assert row["sha"] == commit_sha
-    assert row["repo_name"] == "aaa/repo"
-    assert row["branch"] == "other"
+    assert row["repo_name"] == expected_repo
+    assert row["branch"] == expected_branch
 
 
 # --- 004 convergence T033: oversized numeric pagination positions ------------

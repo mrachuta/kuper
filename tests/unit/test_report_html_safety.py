@@ -5,6 +5,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+from support import patch_redaction_markers
 
 from kuper import gitlab_activity as activity
 from kuper.gitlab_activity import KuperOutput, KuperReportError
@@ -423,9 +424,7 @@ def test_report_failure_message_empty_detail_and_exhaustion(monkeypatch):
 
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
     assert activity._report_failure_message("write report", "TOKEN detail", token) == ""
 
 
@@ -502,3 +501,161 @@ def test_report_failure_formatted_exception_omits_chained_cause(
     assert not destination.exists()
     assert list(tmp_path.glob("*.tmp")) == []
     assert list(tmp_path.glob(".*.tmp")) == []
+
+
+# --- Legacy report rendering contracts (moved from test_kuper_unit) ---
+
+
+def test_generate_report_creates_html(tmp_path, monkeypatch):
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    output = KuperOutput(template_dir=templates)
+    (templates / "template.html").write_text(
+        "<html><body><h1>{{ report_title }}</h1>{{ commits }}</body></html>",
+        encoding="utf-8",
+    )
+    (templates / "commit_template.html").write_text(
+        "<article>{{ sha }} {{ branch }} {{ date }} {{ commit_message }} {{ diff }}</article>",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    generated_path = output.generate_report(
+        commits=[
+            {
+                "repo_name": "team/repo-a",
+                "url": "https://example/commit/1",
+                "message": "Initial commit\nextra details",
+                "diff": "",
+                "short_sha": "abc12345",
+                "branch": "main",
+                "date": "2026-04-19 10:00",
+            },
+            {
+                "repo_name": "team/repo-b",
+                "url": "https://example/commit/2",
+                "message": "Second commit",
+                "diff": "diff --git a b",
+                "short_sha": "def67890",
+                "branch": "feature/x",
+                "date": "2026-04-19 10:15",
+            },
+        ],
+        report_title="Unit Test Report",
+        output_filename="report.html",
+    )
+
+    report = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert generated_path == tmp_path / "report.html"
+    assert "Unit Test Report" in report
+    assert "<h2>team/repo-a</h2>" in report
+    assert "<h2>team/repo-b</h2>" in report
+    assert "Initial commit" in report
+    assert "Diff not available." in report
+    assert "diff --git a b" in report
+
+
+def test_render_report_preserves_literal_polish_markup_and_slot_like_text(
+    tmp_path,
+):
+    output = KuperOutput()
+    message = "Zażółć gęślą jaźń <b>markup</b> {{ report_status }} {{ sha }}"
+    diff = "+literal {{ report_title }} <script>alert(1)</script>"
+    commit = {
+        "sha": "a" * 40,
+        "repo_name": "team/repo",
+        "date": "2026-12-22 10:00",
+        "branch": "main",
+        "short_sha": "abc12345",
+        "url": "https://example/commit/1",
+        "message": message,
+        "diff": diff,
+        "detail": "available",
+    }
+    report_path = tmp_path / "report.html"
+
+    output.generate_report(
+        [commit],
+        "Literal <report>",
+        str(report_path),
+        report_meta={
+            "report_status": "complete",
+            "report_period": "2026-12-22 to 2026-12-22 (UTC)",
+            "report_scope": "instance https://gitlab.com; account dev@example.com",
+            "report_gaps": "None",
+            "report_detail": "optional diffs available",
+        },
+    )
+
+    report = report_path.read_text(encoding="utf-8")
+    assert "Zażółć gęślą jaźń" in report
+    assert "&lt;b&gt;markup&lt;/b&gt;" in report
+    assert "<b>markup</b>" not in report
+    assert "{{ report_status }}" in report
+    assert "{{ sha }}" in report
+    assert "{{ report_title }}" in report
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in report
+    assert "<script>alert(1)</script>" not in report
+    assert "Coverage status:</strong> complete" in report
+
+
+def test_generate_report_default_templates_do_not_depend_on_working_directory(
+    tmp_path, monkeypatch
+):
+    output = KuperOutput()
+    monkeypatch.chdir(tmp_path)
+    report_path = tmp_path / "report.html"
+
+    output.generate_report(
+        [
+            {
+                "repo_name": "team/repo",
+                "url": "https://example/commit/1",
+                "message": "message",
+                "diff": "",
+                "short_sha": "abc12345",
+                "branch": "main",
+                "date": "2026-04-19 10:00",
+            }
+        ],
+        "Report",
+        report_path,
+        report_meta={
+            "report_status": "complete",
+            "report_period": "2026-04-19 to 2026-04-19 (UTC)",
+            "report_scope": "instance https://example; account dev@example.com",
+            "report_gaps": "None",
+            "report_detail": "optional diffs not requested",
+        },
+    )
+
+    report = report_path.read_text(encoding="utf-8")
+    assert "Coverage status:</strong> complete" in report
+    assert "2026-04-19 to 2026-04-19 (UTC)" in report
+    assert "Diff omitted (report not requested)." in report
+    assert "{{" not in report
+
+
+def test_print_console_output_for_list_and_diff_modes(capsys):
+    renderer = KuperOutput()
+    commits = [
+        {
+            "repo_name": "team/repo",
+            "date": "2026-04-19 10:00",
+            "branch": "main",
+            "short_sha": "abc12345",
+            "url": "https://example/commit/1",
+            "message": "Commit title\nDetails",
+            "diff": "",
+        }
+    ]
+
+    renderer.print_console_output(commits, fetch_diffs=False)
+    rendered_output = capsys.readouterr().out
+    assert "===> REPOSITORY: team/repo" in rendered_output
+    assert "abc12345" in rendered_output
+    assert "'Commit title'" in rendered_output
+
+    renderer.print_console_output(commits, fetch_diffs=True)
+    rendered_output = capsys.readouterr().out
+    assert "https://example/commit/1" in rendered_output

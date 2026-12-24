@@ -1,6 +1,7 @@
 """Unit regressions for terminal stream redaction matching (FR-001/FR-004)."""
 
 import pytest
+from support import patch_redaction_markers
 
 from kuper import cli as kuper_cli
 
@@ -402,9 +403,7 @@ def test_state_write_non_string_delegates_unchanged():
 def test_crossing_marker_exhaustion_withholds_completion(monkeypatch):
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
     token = "abcdef"
     out = RecordingStream("out")
     state = kuper_cli._StreamRedactionState(token)
@@ -420,9 +419,7 @@ def test_crossing_marker_exhaustion_withholds_completion(monkeypatch):
 def test_redact_text_exhaustion_withholds_remaining_write(monkeypatch):
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
     token = "abcdef"
     out = RecordingStream("out")
     state = kuper_cli._StreamRedactionState(token)

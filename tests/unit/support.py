@@ -7,9 +7,55 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
+from kuper import cli as kuper_cli
 from kuper import gitlab_activity as kuper
+from kuper.gitlab_transport import GitLabTransport
 
 UTC = datetime.timezone.utc
+DEFAULT_USER = {"email": "dev@example.com", "username": "devuser"}
+
+
+def patch_redaction_markers(
+    monkeypatch, named=(), private_start=0xE000, private_end=0xE000
+):
+    """Force redaction marker exhaustion deterministically for a test."""
+    from kuper import redaction
+
+    monkeypatch.setattr(redaction, "NAMED_MARKERS", named)
+    monkeypatch.setattr(redaction, "PRIVATE_USE_START", private_start)
+    monkeypatch.setattr(redaction, "PRIVATE_USE_END", private_end)
+
+
+def install_cli_service(
+    monkeypatch, result, token="t1", user=None, config=None, collector=None
+):
+    """Stub the CLI service seam while leaving CLI rendering real."""
+    monkeypatch.setattr(
+        kuper_cli.KuperService,
+        "get_config",
+        lambda self, path=None: (
+            config
+            if config is not None
+            else {"token": token, "excludes": [], "author_emails": []}
+        ),
+    )
+    monkeypatch.setattr(
+        kuper_cli.KuperService,
+        "create_transport",
+        lambda self, instance, token: object(),
+    )
+    monkeypatch.setattr(
+        kuper_cli.KuperService,
+        "get_current_user",
+        lambda self, instance, token, transport=None: (
+            user if user is not None else dict(DEFAULT_USER)
+        ),
+    )
+    monkeypatch.setattr(
+        kuper_cli.KuperService,
+        "get_gitlab_commits",
+        collector or (lambda self, *args, **kwargs: result),
+    )
 
 
 class FakeClock:
@@ -139,6 +185,41 @@ def make_push_event(
         "created_at": at,
         "push_data": push_data,
     }
+
+
+class RecordingClient:
+    """Fake requests client: answers from a handler and records every call."""
+
+    def __init__(self, handler, clock):
+        self.handler = handler
+        self.clock = clock
+        self.calls = []
+
+    def get(self, url, headers=None, params=None, timeout=None, allow_redirects=True):
+        self.calls.append(
+            {
+                "url": url,
+                "headers": headers,
+                "params": params,
+                "timeout": timeout,
+                "allow_redirects": allow_redirects,
+                "at": self.clock.monotonic(),
+            }
+        )
+        return self.handler(url, params, self.calls)
+
+
+def make_gitlab_transport(clock, handler, token="secret-token", **kwargs):
+    client = RecordingClient(handler, clock)
+    transport = GitLabTransport(
+        "https://gitlab.example",
+        token,
+        http_client=client,
+        clock=clock.monotonic,
+        sleeper=clock.sleep,
+        **kwargs,
+    )
+    return transport, client
 
 
 class FakeGitLab:

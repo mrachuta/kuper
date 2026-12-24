@@ -11,6 +11,5 @@ if str(SRC_DIR) not in sys.path:
 
 from kuper.cli import main
 
-
 if __name__ == "__main__":
     main()

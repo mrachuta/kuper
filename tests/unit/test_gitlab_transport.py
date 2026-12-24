@@ -1,11 +1,19 @@
 import datetime
 import email.utils
-import json
+import io
 import urllib.parse
 
 import pytest
 import requests
+from support import (
+    DecodeErrorResponse,
+)
+from support import FakeClock as SupportFakeClock
+from support import FakeResponse, NullJsonResponse, RecordingClient
+from support import make_gitlab_transport as make_transport
+from support import make_real_response, patch_redaction_markers
 
+from kuper import gitlab_transport
 from kuper.gitlab_transport import (
     GitLabTransport,
     GitLabTransportError,
@@ -13,84 +21,9 @@ from kuper.gitlab_transport import (
 )
 
 
-class FakeClock:
+class FakeClock(SupportFakeClock):
     def __init__(self, start=100.0):
-        self.now = start
-        self.sleeps = []
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-
-class FakeResponse:
-    def __init__(self, payload=None, status_code=200, links=None, headers=None):
-        self.payload = payload if payload is not None else []
-        self.status_code = status_code
-        self.links = links or {}
-        self.headers = headers or {}
-
-    def json(self):
-        return self.payload
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-
-def make_real_response(
-    payload,
-    link_header=None,
-    status_code=200,
-    url="https://gitlab.example/api/v4/items",
-):
-    response = requests.Response()
-    response.status_code = status_code
-    response._content = json.dumps(payload).encode("utf-8")
-    response.encoding = "utf-8"
-    response.headers["Content-Type"] = "application/json"
-    if link_header:
-        response.headers["Link"] = link_header
-    response.url = url
-    return response
-
-
-class RecordingClient:
-    """Fake requests client: answers from a routing table or a callable."""
-
-    def __init__(self, handler, clock):
-        self.handler = handler
-        self.clock = clock
-        self.calls = []
-
-    def get(self, url, headers=None, params=None, timeout=None, allow_redirects=True):
-        self.calls.append(
-            {
-                "url": url,
-                "headers": headers,
-                "params": params,
-                "timeout": timeout,
-                "allow_redirects": allow_redirects,
-                "at": self.clock.monotonic(),
-            }
-        )
-        return self.handler(url, params, self.calls)
-
-
-def make_transport(clock, handler, **kwargs):
-    client = RecordingClient(handler, clock)
-    transport = GitLabTransport(
-        "https://gitlab.example",
-        "secret-token",
-        http_client=client,
-        clock=clock.monotonic,
-        sleeper=clock.sleep,
-        **kwargs,
-    )
-    return transport, client
+        super().__init__(start=start)
 
 
 def test_gate_allows_three_combined_request_starts_per_rolling_second():
@@ -438,24 +371,6 @@ def test_genuine_marker_overlap_sanitizer_keeps_token_absent(token, text):
 # --- 004 regression coverage: read failures, continuation, retry and gate ----
 
 
-class DecodeErrorResponse(FakeResponse):
-    def __init__(self, detail="parser excerpt secret-token <b>markup</b>"):
-        super().__init__({})
-        self.detail = detail
-
-    def json(self):
-        raise ValueError(self.detail)
-
-
-class NullJsonResponse(FakeResponse):
-    def __init__(self, status_code=200, links=None, headers=None):
-        super().__init__({}, status_code=status_code, links=links, headers=headers)
-        self.payload = None
-
-    def json(self):
-        return None
-
-
 def parse_url_query(url):
     pairs = urllib.parse.parse_qsl(
         urllib.parse.urlsplit(url).query, keep_blank_values=True
@@ -765,42 +680,30 @@ def test_pagination_rejects_duplicate_next_keys_and_canonical_cycles():
     assert len(client.calls) == 2
 
 
-def test_pagination_rejects_non_advancing_page_position():
+@pytest.mark.parametrize(
+    "next_pages,expected_first_page",
+    [
+        (["?page=3", "?page=2"], "3"),
+        (["?page=2", "?page=02"], "2"),
+    ],
+)
+def test_pagination_rejects_non_advancing_page_position(
+    next_pages, expected_first_page
+):
     clock = FakeClock()
-    seen = []
     responses = [
-        FakeResponse([{"id": 1}], links={"next": {"url": "?page=3"}}),
-        FakeResponse([{"id": 2}], links={"next": {"url": "?page=2"}}),
+        FakeResponse([{"id": 1}], links={"next": {"url": next_pages[0]}}),
+        FakeResponse([{"id": 2}], links={"next": {"url": next_pages[1]}}),
         FakeResponse([{"id": 3}]),
     ]
-    transport, client = make_transport(clock, _pagination_handler(responses, seen))
+    transport, client = make_transport(clock, _pagination_handler(responses, []))
 
     with pytest.raises(GitLabTransportError, match="advance") as exc:
         transport.get_paginated("/api/v4/items", context="items")
 
     assert exc.value.kind == "continuation"
     assert len(client.calls) == 2
-    assert parse_url_query(client.calls[1]["url"])[0]["page"] == "3"
-    assert clock.sleeps == []
-    assert transport.terminal_error is None
-
-
-def test_pagination_rejects_equal_page_position_with_equivalent_spelling():
-    clock = FakeClock()
-    seen = []
-    responses = [
-        FakeResponse([{"id": 1}], links={"next": {"url": "?page=2"}}),
-        FakeResponse([{"id": 2}], links={"next": {"url": "?page=02"}}),
-        FakeResponse([{"id": 3}]),
-    ]
-    transport, client = make_transport(clock, _pagination_handler(responses, seen))
-
-    with pytest.raises(GitLabTransportError, match="advance") as exc:
-        transport.get_paginated("/api/v4/items", context="items")
-
-    assert exc.value.kind == "continuation"
-    assert len(client.calls) == 2
-    assert parse_url_query(client.calls[1]["url"])[0]["page"] == "2"
+    assert parse_url_query(client.calls[1]["url"])[0]["page"] == expected_first_page
     assert clock.sleeps == []
     assert transport.terminal_error is None
 
@@ -1234,12 +1137,22 @@ def test_maximum_safe_page_position_is_accepted_and_empty_page_finishes():
 # --- 004 convergence T035: multi-valued Link rel relation tokens ------------
 
 
-@pytest.mark.parametrize("rel", ["next last", "prev next last", "NEXT last"])
-def test_real_response_multivalued_link_rel_next_follows_later_page(rel):
+@pytest.mark.parametrize(
+    "link_params",
+    [
+        'rel="next last"',
+        'rel="prev next last"',
+        'rel="NEXT last"',
+        'title="a;b"; rel="next"',
+        'title="a;b"; rel="next last"',
+        'rel="next"; title="a;b"',
+    ],
+)
+def test_real_response_link_params_follow_later_page(link_params):
     clock = FakeClock()
     first = make_real_response(
         [],
-        link_header=("<https://gitlab.example/api/v4/items?page=2>; " f'rel="{rel}"'),
+        link_header=("<https://gitlab.example/api/v4/items?page=2>; " f"{link_params}"),
     )
     second = make_real_response([{"id": 2}])
     responses = [first, second]
@@ -1258,30 +1171,75 @@ def test_real_response_multivalued_link_rel_next_follows_later_page(rel):
 
 
 @pytest.mark.parametrize(
-    "next_url, marker",
+    "header, marker",
     [
         (
-            "https://evil.example/api/v4/items?page=2",
+            '<https://evil.example/api/v4/items?page=2>; rel="next last"',
             "refused off-origin",
         ),
         (
-            "/api/v4/items?page=" + "9" * 5000,
+            "</api/v4/items?page=" + "9" * 5000 + '>; rel="next last"',
             "page position",
         ),
         (
-            "/api/v4/items?page=2&page=3",
+            '</api/v4/items?page=2&page=3>; rel="next last"',
             "duplicate query parameters",
+        ),
+        (
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            'title="unterminated; rel=next',
+            "malformed",
+        ),
+        (
+            '<https://gitlab.example/api/v4/items?page=2>; rel="next"; badparam',
+            "malformed",
+        ),
+        (
+            '<https://gitlab.example/api/v4/items?page=2>; rel="next"; rel="prev"',
+            "malformed",
+        ),
+        (
+            "not a link",
+            "malformed",
+        ),
+        (
+            '<https://gitlab.example/api/v4/items?page=2>; rel="next", '
+            '<https://gitlab.example/api/v4/items?page=3>; rel="next"',
+            "ambiguous",
+        ),
+        (
+            '<https://gitlab.example/api/v4/items?page=2>; rel="next last", '
+            '<https://gitlab.example/api/v4/items?page=3>; rel="next last"',
+            "ambiguous",
+        ),
+        (
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            'rel="next"; anchor="https://evil.example/api/v4/items?page=1"',
+            "anchor",
+        ),
+        (
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            'rel="next"; anchor="https://gitlab.example/api/v4/other"',
+            "anchor",
+        ),
+        (
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            'rel="next"; anchor="/api/v4/items?page=1"',
+            "anchor",
+        ),
+        (
+            "<https://gitlab.example/api/v4/items?page=2>; "
+            'rel="next"; anchor="#other"',
+            "anchor",
         ),
     ],
 )
-def test_real_response_multivalued_link_next_target_is_validated(next_url, marker):
+def test_real_response_link_continuation_failures_are_typed(header, marker):
     clock = FakeClock()
-    first = make_real_response(
-        [],
-        link_header=f'<{next_url}>; rel="next last"',
-    )
-    second = make_real_response([{"id": 2}])
-    responses = [first, second]
+    responses = [
+        make_real_response([], link_header=header),
+        make_real_response([{"id": 2}]),
+    ]
     transport, client = make_transport(
         clock, lambda url, params, calls: responses.pop(0)
     )
@@ -1296,209 +1254,75 @@ def test_real_response_multivalued_link_next_target_is_validated(next_url, marke
     assert transport.terminal_error is None
 
 
-# --- 004 convergence T036: ambiguous duplicate next Link relations ----------
-
-
-@pytest.mark.parametrize("rel", ["next", "next last"])
-def test_real_response_duplicate_next_link_relations_are_ambiguous(rel):
-    clock = FakeClock()
-    first = make_real_response(
-        [],
-        link_header=(
-            f'<https://gitlab.example/api/v4/items?page=2>; rel="{rel}", '
-            f'<https://gitlab.example/api/v4/items?page=3>; rel="{rel}"'
-        ),
-    )
-    second = make_real_response([{"id": 2}])
-    responses = [first, second]
-    transport, client = make_transport(
-        clock, lambda url, params, calls: responses.pop(0)
-    )
-
-    with pytest.raises(GitLabTransportError) as exc:
-        transport.get_paginated("/api/v4/items", context="items")
-
-    assert exc.value.kind == "continuation"
-    assert "ambiguous" in str(exc.value)
-    assert len(client.calls) == 1
-    assert clock.sleeps == []
-    assert transport.terminal_error is None
-
-
-# --- 004 convergence T037: quoted semicolons in raw Link parameters ---------
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        'title="a;b"; rel="next"',
-        'title="a;b"; rel="next last"',
-        'rel="next"; title="a;b"',
-    ],
-)
-def test_real_response_quoted_semicolon_link_param_follows_next(params):
-    clock = FakeClock()
-    first = make_real_response(
-        [],
-        link_header=("<https://gitlab.example/api/v4/items?page=2>; " f"{params}"),
-    )
-    second = make_real_response([{"id": 2}])
-    responses = [first, second]
-    transport, client = make_transport(
-        clock, lambda url, params, calls: responses.pop(0)
-    )
-
-    items = transport.get_paginated("/api/v4/items", context="items")
-
-    assert items == [{"id": 2}]
-    assert len(client.calls) == 2
-    query, _ = parse_url_query(client.calls[1]["url"])
-    assert query["page"] == "2"
-    assert clock.sleeps == []
-    assert transport.terminal_error is None
-
-
-@pytest.mark.parametrize(
-    "header",
-    [
-        "<https://gitlab.example/api/v4/items?page=2>; "
-        'title="unterminated; rel=next',
-        '<https://gitlab.example/api/v4/items?page=2>; rel="next"; badparam',
-        '<https://gitlab.example/api/v4/items?page=2>; rel="next"; rel="prev"',
-        "not a link",
-    ],
-)
-def test_real_response_malformed_link_header_is_typed_continuation_failure(header):
-    clock = FakeClock()
-    first = make_real_response([], link_header=header)
-    second = make_real_response([{"id": 2}])
-    responses = [first, second]
-    transport, client = make_transport(
-        clock, lambda url, params, calls: responses.pop(0)
-    )
-
-    with pytest.raises(GitLabTransportError) as exc:
-        transport.get_paginated("/api/v4/items", context="items")
-
-    assert exc.value.kind == "continuation"
-    assert "malformed" in str(exc.value)
-    assert len(client.calls) == 1
-    assert clock.sleeps == []
-    assert transport.terminal_error is None
-
-
-# --- 004 convergence T038: Link anchor context overrides --------------------
-
-
-@pytest.mark.parametrize(
-    "anchor",
-    [
-        "https://evil.example/api/v4/items?page=1",
-        "https://gitlab.example/api/v4/other",
-        "/api/v4/items?page=1",
-        "#other",
-    ],
-)
-def test_real_response_next_link_anchor_context_override_is_rejected(anchor):
-    clock = FakeClock()
-    first = make_real_response(
-        [],
-        link_header=(
-            "<https://gitlab.example/api/v4/items?page=2>; "
-            f'rel="next"; anchor="{anchor}"'
-        ),
-    )
-    second = make_real_response([{"id": 2}])
-    responses = [first, second]
-    transport, client = make_transport(
-        clock, lambda url, params, calls: responses.pop(0)
-    )
-
-    with pytest.raises(GitLabTransportError) as exc:
-        transport.get_paginated("/api/v4/items", context="items")
-
-    assert exc.value.kind == "continuation"
-    assert "anchor" in str(exc.value)
-    assert len(client.calls) == 1
-    assert clock.sleeps == []
-    assert transport.terminal_error is None
-
-
 def test_real_response_next_link_anchor_matching_request_context_is_followed():
-    clock = FakeClock()
-    first = make_real_response(
-        [],
-        link_header=(
-            "<https://gitlab.example/api/v4/items?page=2>; "
-            'rel="next"; anchor="https://gitlab.example/api/v4/items"'
-        ),
-    )
-    second = make_real_response([{"id": 2}])
-    responses = [first, second]
-    transport, client = make_transport(
-        clock, lambda url, params, calls: responses.pop(0)
-    )
-
-    items = transport.get_paginated("/api/v4/items", context="items")
-
-    assert items == [{"id": 2}]
-    assert len(client.calls) == 2
-    query, _ = parse_url_query(client.calls[1]["url"])
-    assert query["page"] == "2"
-
-
-@pytest.mark.parametrize(
-    "anchor,accepted",
-    [
-        ("/api/v4/items", False),
-        ("/api/v4/items?ref_name=wrong&per_page=1", False),
-        ("/api/v4/items?ref_name=main&per_page=1", True),
-        ("?ref_name=main&per_page=1", True),
-    ],
-)
-def test_t039_anchor_uses_effective_query(anchor, accepted):
     clock = FakeClock()
     responses = [
         make_real_response(
             [],
-            link_header=f'<https://gitlab.example/api/v4/items?page=2>; rel="next"; anchor="{anchor}"',
+            link_header=(
+                "<https://gitlab.example/api/v4/items?page=2>; "
+                'rel="next"; anchor="https://gitlab.example/api/v4/items"'
+            ),
         ),
         make_real_response([{"id": 2}]),
     ]
     transport, client = make_transport(
         clock, lambda url, params, calls: responses.pop(0)
     )
-    if accepted:
-        assert transport.get_paginated(
-            "/api/v4/items", params={"ref_name": "main", "per_page": 1}
-        ) == [{"id": 2}]
-        assert len(client.calls) == 2
-    else:
-        with pytest.raises(GitLabTransportError) as exc:
-            transport.get_paginated(
-                "/api/v4/items", params={"ref_name": "main", "per_page": 1}
-            )
-        assert exc.value.kind == "continuation"
-        assert len(client.calls) == 1
+
+    items = transport.get_paginated("/api/v4/items", context="items")
+
+    assert items == [{"id": 2}]
+    assert len(client.calls) == 2
+    query, _ = parse_url_query(client.calls[1]["url"])
+    assert query["page"] == "2"
 
 
 @pytest.mark.parametrize(
-    "query,accepted",
+    "anchor, params, accepted",
     [
-        ("ref_name=a%2E%2Eb&per_page=1", True),
-        ("ref_name=a%2e%2eb&per_page=1", True),
-        ("ref_name=a%2E%2Ec&per_page=1", False),
-        ("ref_name=a%26x%3Db&per_page=1", False),
+        ("/api/v4/items", {"ref_name": "main", "per_page": 1}, False),
+        (
+            "/api/v4/items?ref_name=wrong&per_page=1",
+            {"ref_name": "main", "per_page": 1},
+            False,
+        ),
+        (
+            "/api/v4/items?ref_name=main&per_page=1",
+            {"ref_name": "main", "per_page": 1},
+            True,
+        ),
+        ("?ref_name=main&per_page=1", {"ref_name": "main", "per_page": 1}, True),
+        (
+            "/api/v4/items?ref_name=a%2E%2Eb&per_page=1",
+            {"ref_name": "a..b", "per_page": 1},
+            True,
+        ),
+        (
+            "/api/v4/items?ref_name=a%2e%2eb&per_page=1",
+            {"ref_name": "a..b", "per_page": 1},
+            True,
+        ),
+        (
+            "/api/v4/items?ref_name=a%2E%2Ec&per_page=1",
+            {"ref_name": "a..b", "per_page": 1},
+            False,
+        ),
+        (
+            "/api/v4/items?ref_name=a%26x%3Db&per_page=1",
+            {"ref_name": "a..b", "per_page": 1},
+            False,
+        ),
     ],
 )
-def test_t040_anchor_percent_encoded_unreserved_query(query, accepted):
+def test_anchor_uses_effective_query(anchor, params, accepted):
     clock = FakeClock()
     responses = [
         make_real_response(
             [],
             link_header=(
-                '<https://gitlab.example/api/v4/items?page=2>; rel="next"; '
-                f'anchor="/api/v4/items?{query}"'
+                "<https://gitlab.example/api/v4/items?page=2>; "
+                f'rel="next"; anchor="{anchor}"'
             ),
         ),
         make_real_response([{"id": 2}]),
@@ -1507,15 +1331,11 @@ def test_t040_anchor_percent_encoded_unreserved_query(query, accepted):
         clock, lambda url, params, calls: responses.pop(0)
     )
     if accepted:
-        assert transport.get_paginated(
-            "/api/v4/items", params={"ref_name": "a..b", "per_page": 1}
-        ) == [{"id": 2}]
+        assert transport.get_paginated("/api/v4/items", params=params) == [{"id": 2}]
         assert len(client.calls) == 2
     else:
         with pytest.raises(GitLabTransportError) as exc:
-            transport.get_paginated(
-                "/api/v4/items", params={"ref_name": "a..b", "per_page": 1}
-            )
+            transport.get_paginated("/api/v4/items", params=params)
         assert exc.value.kind == "continuation"
         assert len(client.calls) == 1
 
@@ -1555,9 +1375,7 @@ def test_sanitize_repeated_and_short_tokens():
 def test_sanitize_exhaustion_emits_fixed_credential_free_wording(monkeypatch):
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
     token = "exhaust-token-1301"
     transport = GitLabTransport("https://gitlab.example", token)
 
@@ -1587,9 +1405,7 @@ def test_request_failure_sanitizes_credential_and_keeps_kind(monkeypatch):
 
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
     transport2 = GitLabTransport(
         "https://gitlab.example", token, http_client=FailingClient()
     )
@@ -1605,9 +1421,7 @@ def test_request_failure_sanitizes_credential_and_keeps_kind(monkeypatch):
 def test_sanitize_fallback_exhaustion_whites_out(monkeypatch):
     from kuper import gitlab_transport, redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_START", 0xE000)
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", 0xE000)
+    patch_redaction_markers(monkeypatch)
     monkeypatch.setattr(
         gitlab_transport, "_SANITIZED_FALLBACK_MESSAGES", ("token-only",)
     )
@@ -1669,8 +1483,7 @@ def test_t033_complete_transport_diagnostics_are_redacted(token, scenario, kind)
 def test_t033_transport_marker_exhaustion_withholds_full_message(monkeypatch):
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", redaction.PRIVATE_USE_START)
+    patch_redaction_markers(monkeypatch)
     transport = GitLabTransport(
         "https://gitlab.example",
         "HTTP",
@@ -1701,8 +1514,7 @@ def test_t033_exhaustion_preserves_actionable_reason(
 ):
     from kuper import redaction
 
-    monkeypatch.setattr(redaction, "NAMED_MARKERS", ())
-    monkeypatch.setattr(redaction, "PRIVATE_USE_END", redaction.PRIVATE_USE_START)
+    patch_redaction_markers(monkeypatch)
 
     class Client:
         def get(self, *args, **kwargs):
@@ -1785,3 +1597,153 @@ def test_t035_terminal_reason_wording_survives_collisions(scenario, token, clue)
         transport.get_json("/items", context="project")
     assert str(latched.value) == message
     assert latched.value.kind == "terminal"
+
+
+def test_protected_tracebacks_emits_safe_summary_and_exits(monkeypatch):
+    stream = io.StringIO()
+    monkeypatch.setattr(gitlab_transport.sys, "stderr", stream)
+    monkeypatch.setattr(
+        gitlab_transport,
+        "_GUARDED_EMISSIONS",
+        gitlab_transport._GuardedEmissionContext(),
+    )
+    transport = GitLabTransport("https://gitlab.example", "guard-token-1")
+
+    with transport.protected_tracebacks():
+        marker = "ok"
+    assert marker == "ok"
+    assert stream.getvalue() == ""
+
+    with pytest.raises(SystemExit) as exc:
+        with transport.protected_tracebacks():
+            raise GitLabTransportError(
+                "Could not fetch items: upstream guard-token-1",
+                kind=gitlab_transport.KIND_HTTP,
+            )
+
+    assert exc.value.code == 1
+    output = stream.getvalue()
+    assert "guard-token-1" not in output
+    assert "GitLabTransportError" in output
+    assert "Traceback" not in output
+    assert output.endswith("\n")
+    assert output.count("GitLabTransportError") == 1
+
+
+def test_protected_tracebacks_withholds_unsafe_candidate_and_skips_ineligible(
+    monkeypatch,
+):
+    stream = io.StringIO()
+    monkeypatch.setattr(gitlab_transport.sys, "stderr", stream)
+    monkeypatch.setattr(
+        gitlab_transport,
+        "_GUARDED_EMISSIONS",
+        gitlab_transport._GuardedEmissionContext(),
+    )
+    transport = GitLabTransport("https://gitlab.example", "guard-token-2")
+    monkeypatch.setattr(
+        transport,
+        "_traceback_payload_candidates",
+        lambda error: [transport._token + "\n"],
+    )
+
+    with pytest.raises(SystemExit):
+        with transport.protected_tracebacks():
+            raise RuntimeError("boom")
+    assert stream.getvalue() == ""
+
+    ineligible = GitLabTransport("https://gitlab.example", "   ")
+    with pytest.raises(SystemExit):
+        with ineligible.protected_tracebacks():
+            raise RuntimeError("plain failure")
+    assert stream.getvalue() == "RuntimeError: plain failure\n"
+
+
+def test_protected_tracebacks_withholds_boundary_split_across_emissions(monkeypatch):
+    stream = io.StringIO()
+    context = gitlab_transport._GuardedEmissionContext()
+    monkeypatch.setattr(gitlab_transport.sys, "stderr", stream)
+    monkeypatch.setattr(gitlab_transport, "_GUARDED_EMISSIONS", context)
+    token = "http)\nGitLabTransportError"
+    transport = GitLabTransport("https://gitlab.example", token)
+    context.record(stream, "Could not fetch items: upstream http)\n", token)
+    monkeypatch.setattr(
+        transport,
+        "_traceback_payload_candidates",
+        lambda error: ["GitLabTransportError: guarded failure\n"],
+    )
+
+    with pytest.raises(SystemExit):
+        with transport.protected_tracebacks():
+            raise RuntimeError("boom")
+
+    assert token not in stream.getvalue()
+    assert stream.getvalue() == ""
+
+
+@pytest.mark.parametrize(
+    "token, kind, expected_wordings",
+    [
+        (
+            "diag-token",
+            gitlab_transport.KIND_HTTP,
+            gitlab_transport._KIND_FALLBACK_WORDINGS[gitlab_transport.KIND_HTTP],
+        ),
+        (
+            "JSON",
+            gitlab_transport.KIND_INVALID_JSON,
+            gitlab_transport._KIND_FALLBACK_WORDINGS[
+                gitlab_transport.KIND_INVALID_JSON
+            ],
+        ),
+        ("RuntimeError", None, gitlab_transport._GENERIC_FALLBACK_WORDINGS),
+    ],
+)
+def test_traceback_payload_candidates_cover_kind_and_generic_fallbacks(
+    token, kind, expected_wordings
+):
+    transport = GitLabTransport("https://gitlab.example", token)
+    if kind is None:
+        error = RuntimeError("unexpected failure " + token)
+    else:
+        error = GitLabTransportError("upstream failure " + token, kind=kind)
+
+    candidates = transport._traceback_payload_candidates(error)
+
+    assert candidates
+    assert all(isinstance(candidate, str) for candidate in candidates)
+    assert any(wording in candidates for wording in expected_wordings)
+    if kind is not None:
+        assert any("failure kind: " + kind in candidate for candidate in candidates)
+
+
+@pytest.mark.parametrize(
+    "token, text, expected",
+    [
+        (None, "prefix", ""),
+        ("   ", "prefix", ""),
+        ("abcd", "zzz", ""),
+        ("abcd", "safe abc", "abc"),
+        ("a", "abc", ""),
+    ],
+)
+def test_trailing_token_prefix_detects_only_eligible_partial_matches(
+    token, text, expected
+):
+    assert gitlab_transport._trailing_token_prefix(text, token) == expected
+
+
+def test_guarded_emission_context_tracks_stream_and_order_tails():
+    context = gitlab_transport._GuardedEmissionContext()
+    out, err = object(), object()
+
+    assert context.tail_contexts(out) == []
+    context.record(out, "prefix ab", "abcd")
+    assert context.tail_contexts(out) == ["ab"]
+    assert context.tail_contexts(err) == ["ab"]
+    context.record(err, "cd", "abcd")
+    assert context.tail_contexts(out) == ["ab"]
+    assert context.tail_contexts(err) == []
+    context.record(out, "zz", None)
+    assert context.tail_contexts(out) == []
+    assert context.tail_contexts(err) == []
