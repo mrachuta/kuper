@@ -449,8 +449,12 @@ def test_selection_matrix_has_no_live_overlap(tmp_path):
     default = _run_pytest_subprocess(tmp_path, [], env_override=env)
     assert default.returncode == 0, default.stdout + default.stderr
     default_nodes = _collected_nodes(default.stdout)
-    assert len(default_nodes) == 1
+    assert len(default_nodes) == 2
     assert "test_cli_accepts_end_date_in_real_subprocess" in default.stdout
+    assert (
+        "test_report_artifact_check_accepts_redesigned_layout_period_and_footer"
+        in default.stdout
+    )
 
     offline = _run_pytest_subprocess(
         tmp_path,
@@ -493,7 +497,7 @@ def test_selection_matrix_has_no_live_overlap(tmp_path):
     sandbox_nodes = _collected_nodes(sandbox.stdout)
     assert len(sandbox_nodes) == 6
     assert sandbox_nodes.isdisjoint(default_nodes | readonly_nodes)
-    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 8
+    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 9
 
 
 # --- T009/T010: opt-in guard skips before credentials, children, or sockets --
@@ -2084,18 +2088,24 @@ def test_cleanup_unknown_mr_state_is_unresolved_and_never_written():
 
 def _commit_block(sha: str, branch: str, url: str, date: str, message: str) -> str:
     return (
-        '<div class="commit">\n'
-        f'  <h3><a href="{html.escape(url, quote=True)}" target="_blank" '
-        f'rel="noopener noreferrer">{html.escape(message, quote=True)}</a></h3>\n'
+        '<article class="commit">\n'
+        f'  <h3 class="commit-subject"><a href="{html.escape(url, quote=True)}" '
+        f'target="_blank" rel="noopener noreferrer">'
+        f"{html.escape(message, quote=True)}</a></h3>\n"
         '  <div class="commit-summary">\n'
-        f"    <div><strong>SHA:</strong> {sha} | "
-        f"<strong>Branch:</strong> {branch} | "
-        f"<strong>Date:</strong> {date}</div>\n"
+        '    <div class="commit-meta">\n'
+        f"      <span><strong>SHA:</strong> {html.escape(sha, quote=True)}</span>\n"
+        f"      <span><strong>Branch:</strong> {html.escape(branch, quote=True)}</span>\n"
+        f"      <span><strong>Date:</strong> {html.escape(date, quote=True)}</span>\n"
+        "    </div>\n"
         '    <div class="detail-state"><strong>Optional detail:</strong> '
         "Not requested</div>\n"
         "  </div>\n"
-        "  <details><summary>Details and Diff</summary><pre>diff</pre></details>\n"
-        "</div>\n"
+        '  <details class="commit-details">\n'
+        "    <summary>Details and Diff</summary>\n"
+        '    <pre class="diff-body">diff</pre>\n'
+        "  </details>\n"
+        "</article>\n"
     )
 
 
@@ -2195,6 +2205,92 @@ def test_terminal_summary_report_mode_urls_reconcile_with_report_blocks():
     assert h.reconcile_report_rows(empty_summary, _report_document([])) == ()
     with pytest.raises(h.LiveCheckError):
         h.reconcile_report_rows(empty_summary, report_html)
+
+
+def test_packaged_renderer_report_rows_reconcile_as_report_mode_urls(tmp_path):
+    from kuper.gitlab_activity import KuperOutput
+
+    sha_one = "a" * 40
+    sha_two = "b" * 40
+    url_one = f"https://gitlab.example/team/one/-/commit/{sha_one}?x=1&y=2"
+    url_two = f"https://gitlab.example/team/two/-/commit/{sha_two}"
+    commits = [
+        {
+            "sha": sha_one,
+            "short_sha": "abc12345",
+            "repo_name": "team/one",
+            "branch": "main",
+            "date": "2026-12-23 09:00",
+            "message": 'First <b>& "quoted" subject',
+            "url": url_one,
+            "diff": "",
+            "detail": "not_requested",
+        },
+        {
+            "sha": sha_two,
+            "short_sha": "abc12345",
+            "repo_name": "team/one",
+            "branch": "feature/x",
+            "date": "2026-12-23 09:30",
+            "message": "Second subject with same short id",
+            "url": url_two,
+            "diff": "",
+            "detail": "not_requested",
+        },
+        {
+            "sha": "c" * 40,
+            "short_sha": "def67890",
+            "repo_name": "team/two",
+            "branch": "main",
+            "date": "2026-12-23 10:00",
+            "message": "Third subject Zażółć",
+            "url": f"https://gitlab.example/team/two/-/commit/{'c' * 40}",
+            "diff": "",
+            "detail": "not_requested",
+        },
+    ]
+    report_path = KuperOutput().generate_report(
+        commits,
+        "Harness rows",
+        str(tmp_path / "report.html"),
+        secret="harness-token-0001",
+    )
+    report_html = report_path.read_text(encoding="utf-8")
+    rows = h.report_rows(report_html)
+    assert report_html.count('<article class="commit">') == len(commits)
+    assert [
+        (row.short_sha, row.branch, row.url, row.date, row.message) for row in rows
+    ] == [
+        (
+            commit["short_sha"],
+            commit["branch"],
+            commit["url"],
+            commit["date"],
+            commit["message"],
+        )
+        for commit in commits
+    ]
+
+    terminal_lines = [
+        "Report period: 2026-12-23 to 2026-12-23 (UTC)",
+        "Coverage status: complete",
+        "===> REPOSITORY: team/one",
+        url_one,
+        url_two,
+        f"https://gitlab.example/team/two/-/commit/{'c' * 40}",
+        f"Report generated: {report_path}",
+    ]
+    summary = h.parse_terminal_summary("\n".join(terminal_lines) + "\n")
+    assert summary.rows == ()
+    assert len(summary.report_urls) == len(commits)
+    reconciled = h.reconcile_report_rows(summary, report_html)
+    assert reconciled == rows
+
+    legacy_markup = report_html.replace(
+        '<article class="commit">', '<div class="commit">'
+    ).replace("</article>", "</div>")
+    with pytest.raises(h.LiveCheckError):
+        h.report_rows(legacy_markup)
 
 
 def test_sandbox_preflight_rejects_oversized_project_id_safely(tmp_path):

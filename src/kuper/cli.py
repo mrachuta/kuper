@@ -108,13 +108,13 @@ def build_report_period(start_value, end_value=None, now=None):
     )
 
 
-def utc_generation_date(now=None):
-    """Return the UTC calendar date of report generation."""
+def utc_generation_timestamp(now=None):
+    """Return the UTC generation timestamp as YYYY-MM-DD HH:MM UTC."""
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=datetime.timezone.utc)
-    return now.astimezone(datetime.timezone.utc).date().isoformat()
+    return now.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def safe_filename_component(value):
@@ -164,6 +164,55 @@ def _period_summary(period_info, period, end_label):
         except ValueError:
             pass
     return f"{start} to {end_label} (UTC)"
+
+
+def _parse_utc_moment(value):
+    if not value:
+        return None
+    if isinstance(value, datetime.datetime):
+        moment = value
+    else:
+        try:
+            moment = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.astimezone(datetime.timezone.utc)
+
+
+def _format_utc_moment(moment):
+    if moment.microsecond:
+        return moment.strftime("%Y-%m-%d %H:%M:%S.%f")
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _period_header_dates(period_info, period, end_label):
+    info = period_info or {}
+    start = info.get("start") or period.start_date.isoformat()
+    end = info.get("end") or end_label
+    return f"{start} – {end}"
+
+
+def _period_exact_utc(period_info, period, end_label):
+    info = period_info or {}
+    start_moment = _parse_utc_moment(info.get("start_at")) or period.start_at
+    start = _format_utc_moment(start_moment)
+    if info.get("end_at"):
+        end_moment = _parse_utc_moment(info.get("end_at")) or period.end_at
+        if end_moment is None:
+            end_fallback = info.get("end") or end_label
+            return f"{start} – {end_fallback} UTC"
+        return f"{start} – {_format_utc_moment(end_moment)} UTC"
+    cutoff_moment = _parse_utc_moment(info.get("cutoff"))
+    if cutoff_moment is None and period.end_at is not None:
+        return f"{start} – {_format_utc_moment(period.end_at)} UTC"
+    if cutoff_moment is None:
+        cutoff_moment = period.cutoff
+    if cutoff_moment is not None:
+        return f"{start} – {_format_utc_moment(cutoff_moment)} UTC (run start)"
+    end = info.get("end") or end_label
+    return f"{start} – {end} UTC (run start)"
 
 
 def _gap_lines(gaps):
@@ -534,23 +583,24 @@ def _run(args, service, output, period, config):
             f"Commit Report for {user['email']} - Period: "
             f"{period_info.get('start', period.start_date.isoformat())} to "
             f"{period_info.get('end', end_label)}"
-            if period_info.get("end_at")
-            else f"Commit Report for {user['email']} - Period: {display_period}"
         )
         verified_zero = (
             "No qualifying commits found within the verified scope."
             if not commits and status != STATUS_INCOMPLETE
             else ""
         )
+        scope = result.get("scope", {}) or {}
         report_meta = {
             "report_status": display_status,
             "report_status_class": ("alert" if status == STATUS_INCOMPLETE else "ok"),
-            "report_period": display_period,
-            "report_scope": scope_summary,
-            "report_gaps": "\n".join(_gap_lines(gaps)) or "None",
+            "report_period": _period_header_dates(period_info, period, end_label),
+            "report_period_exact": _period_exact_utc(period_info, period, end_label),
+            "report_generated": utc_generation_timestamp(),
+            "report_account": scope.get("account") or user["email"],
+            "report_instance": scope.get("instance") or instance,
             "report_detail": _detail_summary(result.get("detail")),
             "report_zero": verified_zero,
-            "report_generated": utc_generation_date(),
+            "report_gaps": "\n".join(_gap_lines(gaps)),
         }
         try:
             report_path = output.generate_report(

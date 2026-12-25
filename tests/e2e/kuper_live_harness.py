@@ -475,11 +475,14 @@ def parse_terminal_summary(stdout: str) -> TerminalSummary:
 
 
 _REPORT_COMMIT_RE = re.compile(
-    r'<div class="commit">\s*'
-    r'<h3><a href="(?P<url>[^"]*)"[^>]*>(?P<message>.*?)</a></h3>'
-    r".*?<strong>SHA:</strong>\s*(?P<short_sha>[^<|]+?)\s*\|\s*"
-    r"<strong>Branch:</strong>\s*(?P<branch>.*?)\s*\|\s*"
-    r"<strong>Date:</strong>\s*(?P<date>[^<]+?)\s*</div>",
+    r'<article class="commit">\s*'
+    r'<h3 class="commit-subject"><a href="(?P<url>[^"]*)"[^>]*>'
+    r"(?P<message>.*?)</a></h3>\s*"
+    r'<div class="commit-summary">\s*'
+    r'<div class="commit-meta">\s*'
+    r"<span><strong>SHA:</strong>\s*(?P<short_sha>[^<]*?)</span>\s*"
+    r"<span><strong>Branch:</strong>\s*(?P<branch>.*?)</span>\s*"
+    r"<span><strong>Date:</strong>\s*(?P<date>[^<]*?)</span>",
     re.DOTALL,
 )
 
@@ -488,6 +491,8 @@ def report_rows(report_html: str) -> tuple[TerminalRow, ...]:
     """Parse rendered HTML commit blocks into terminal-row equivalents."""
     if not isinstance(report_html, str):
         raise LiveCheckError("report content is unusable")
+    if '<div class="commit">' in report_html:
+        raise LiveCheckError("report contains superseded commit block markup")
     rows = tuple(
         TerminalRow(
             short_sha=html.unescape(match.group("short_sha")).strip(),
@@ -498,7 +503,7 @@ def report_rows(report_html: str) -> tuple[TerminalRow, ...]:
         )
         for match in _REPORT_COMMIT_RE.finditer(report_html)
     )
-    if len(rows) != report_html.count('<div class="commit">'):
+    if len(rows) != report_html.count('<article class="commit">'):
         raise LiveCheckError("report commit blocks could not be parsed")
     return rows
 

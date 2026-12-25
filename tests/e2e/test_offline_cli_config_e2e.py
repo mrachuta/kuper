@@ -161,7 +161,12 @@ def test_default_config_controls_authentication_and_alias_scope(
     reports = html_reports(tmp_path)
     assert len(reports) == 1
     html_report = reports[0].read_text(encoding="utf-8")
-    assert f"Scope:</strong> {expected_scope}" in html_report
+    assert "Scope:" not in html_report
+    assert expected_scope not in html_report
+    assert "excludes" not in html_report.lower()
+    assert "dev@alias.example" not in html_report
+    assert "<strong>Instance:</strong> https://gitlab.example" in html_report
+    assert "<strong>Account:</strong> dev@example.com" in html_report
     assert "===> REPOSITORY: team/repo" in captured.out
     assert "Commit in team/repo" in html_report
     assert "Error" not in captured.err
@@ -207,7 +212,13 @@ def test_explicit_config_controls_authentication_and_exclusions_without_fallback
     )
     assert _scope_line(captured.out) == f"Report scope: {expected_scope}"
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
-    assert f"Scope:</strong> {expected_scope}" in html_report
+    assert "Scope:" not in html_report
+    assert expected_scope not in html_report
+    assert "excludes" not in html_report.lower()
+    assert "team/repo@main" not in html_report
+    assert "archive/old@main" not in html_report
+    assert "<strong>Instance:</strong> https://gitlab.example" in html_report
+    assert "<strong>Account:</strong> dev@example.com" in html_report
     assert "===> REPOSITORY: archive/old" in captured.out
     assert "Commit in archive/old" in html_report
     assert "===> REPOSITORY: team/repo" not in captured.out
@@ -271,7 +282,12 @@ def test_omitted_and_empty_excludes_preserve_scope_with_alias(
         "projects team/repo; branches team/repo@main"
     )
     html_report = html_reports(workdir)[0].read_text(encoding="utf-8")
-    assert f"Scope:</strong> {scenario_scope(scope)}" in html_report
+    assert "Scope:" not in html_report
+    assert scenario_scope(scope) not in html_report
+    assert "dev@alias.example" not in html_report
+    assert "team/repo@main" not in html_report
+    assert "<strong>Instance:</strong> https://gitlab.example" in html_report
+    assert "<strong>Account:</strong> dev@example.com" in html_report
     assert "===> REPOSITORY: team/repo" in captured.out
     assert "Commit in team/repo" in html_report
 
@@ -316,7 +332,14 @@ def test_exclusions_hide_paths_and_descendants_in_both_outputs_without_gaps(
         "projects team/repo-tools; branches team/repo-tools@main"
     )
     assert _scope_line(out) == f"Report scope: {expected_scope}"
-    assert f"Scope:</strong> {expected_scope}" in html_report
+    assert "Scope:" not in html_report
+    assert expected_scope not in html_report
+    assert "excludes" not in html_report.lower()
+    assert "archive/old" not in html_report
+    assert "team/repo@" not in html_report
+    assert "team/repo-tools@main" not in html_report
+    assert "<strong>Instance:</strong> https://gitlab.example" in html_report
+    assert "<strong>Account:</strong> dev@example.com" in html_report
     assert "Coverage status: complete" in out
     assert "Coverage status:</strong> complete" in html_report
     assert "GAP [" not in out

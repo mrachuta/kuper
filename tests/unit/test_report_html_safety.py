@@ -75,7 +75,9 @@ def test_dynamic_fields_and_metadata_redacted_before_escaping(tmp_path):
         "report_status": f"status {token}",
         "report_status_class": f"cls-{token}",
         "report_period": f"period {token}",
-        "report_scope": f"scope {token}",
+        "report_period_exact": f"period exact {token}",
+        "report_instance": f"instance {token}",
+        "report_account": f"account {token}",
         "report_gaps": f"gap {token}",
         "report_detail": f"detail {token}",
         "report_zero": f"zero {token}",
@@ -265,12 +267,290 @@ def test_entity_decoded_rendered_attribute_credential_is_refused(tmp_path):
     assert list(tmp_path.glob("*.tmp")) == []
 
 
+def test_report_scope_slot_is_no_longer_consumed(tmp_path):
+    templates = _templates(
+        tmp_path,
+        "<html><body><h1>{{ report_title }}</h1>"
+        "{{ report_scope }}|{{ report_account }}</body></html>",
+    )
+    token = "scope-drop-token-2601"
+
+    report = KuperOutput(template_dir=templates).generate_report(
+        [],
+        "Scope drop",
+        str(tmp_path / "scope.html"),
+        report_meta={
+            "report_scope": f"leaked {token}",
+            "report_account": "dev@example.com",
+        },
+        secret=token,
+    )
+    source = report.read_text(encoding="utf-8")
+
+    assert "{{ report_scope }}" in source
+    assert "leaked" not in source
+    assert token not in source
+    assert "dev@example.com" in source
+
+
+def test_renderer_metadata_defaults_are_empty_strings(tmp_path):
+    templates = _templates(
+        tmp_path,
+        "<html><body><h1>{{ report_title }}</h1>"
+        "{{ report_status }}|{{ report_period }}|{{ report_period_exact }}|"
+        "{{ report_generated }}|{{ report_account }}|{{ report_instance }}|"
+        "{{ report_detail }}|{{ report_zero }}</body></html>",
+    )
+
+    report = KuperOutput(template_dir=templates).generate_report(
+        [],
+        "Defaults report",
+        str(tmp_path / "defaults.html"),
+        secret="dummy-default-token-2602",
+    )
+    source = report.read_text(encoding="utf-8")
+
+    assert "{{" not in source and "}}" not in source
+    assert "|||||||" in source
+    assert "Coverage status:" not in source
+
+
+def test_raw_html_slots_are_renderer_built_and_not_overridable(tmp_path):
+    templates = _templates(
+        tmp_path,
+        "<html><body><h1>{{ report_title }}</h1>"
+        "{{ commits }}{{ report_controls }}{{ report_gaps_alert }}"
+        "{{ unknown_slot }}</body></html>",
+        commit_template="<article>{{ sha }} {{ commit_message }}</article>",
+    )
+    token = "raw-slot-token-2603"
+    commit = _commit(message=f"safe {token} <b>x</b>", short_sha="sha-1")
+    meta = {
+        key: f"injected {token}"
+        for key in ("commits", "report_controls", "report_gaps_alert")
+    }
+    meta.update(
+        {
+            "report_status": f"status {token}",
+            "report_status_class": "alert",
+            "report_gaps": (f"GAP [stage] scope: reason - <b>{token}</b>"),
+        }
+    )
+
+    report = KuperOutput(template_dir=templates).generate_report(
+        [commit],
+        f"Raw slots {token}",
+        str(tmp_path / "raw.html"),
+        report_meta=meta,
+        secret=token,
+    )
+    source = report.read_text(encoding="utf-8")
+
+    assert token not in source
+    assert "injected" not in source
+    assert "<article>sha-1 safe *** &lt;b&gt;x&lt;/b&gt;</article>" in source
+    assert "<b>" not in source
+    assert "&lt;b&gt;" in source
+    assert 'id="expand-all"' in source
+    assert ">Expand all<" in source
+    assert ">Collapse all<" in source
+    assert "{{ unknown_slot }}" in source
+    assert "coverage-alert" in source
+    assert "GAP [stage] scope: reason - &lt;b&gt;***&lt;/b&gt;" in source
+
+
+def test_raw_html_slots_default_empty_for_direct_renderer_callers(tmp_path):
+    templates = _templates(
+        tmp_path,
+        "<html><body><h1>{{ report_title }}</h1>"
+        "<div id='commits'>{{ commits }}</div>"
+        "<div id='controls'>{{ report_controls }}</div>"
+        "<div id='alert'>{{ report_gaps_alert }}</div>"
+        "</body></html>",
+    )
+
+    report = KuperOutput(template_dir=templates).generate_report(
+        [], "Empty defaults", str(tmp_path / "empty.html"), secret="token-2604"
+    )
+    source = report.read_text(encoding="utf-8")
+
+    assert "{{" not in source
+    assert "<button" not in source
+    assert "coverage-alert" not in source
+
+
+def test_packaged_report_commit_controls_and_collapsed_details(tmp_path):
+    commits = [
+        _commit(
+            repo_name="team/one",
+            short_sha="same1234",
+            message="First <b>subject</b>",
+            url="https://gitlab.example/team/one/-/commit/1",
+            detail="available",
+            diff="+added line",
+        ),
+        _commit(
+            repo_name="team/two",
+            short_sha="same1234",
+            message="Second subject",
+            url="https://gitlab.example/team/two/-/commit/2",
+            detail="unavailable",
+            diff="",
+        ),
+    ]
+
+    report = KuperOutput().generate_report(
+        commits,
+        "Commit controls",
+        str(tmp_path / "controls.html"),
+        secret="ctrl-token-2801",
+    )
+    source = report.read_text(encoding="utf-8")
+
+    assert source.count("<h2>team/one</h2>") == 1
+    assert source.count("<h2>team/two</h2>") == 1
+    assert source.count('<details class="commit-details">') == 2
+    assert "<details open" not in source
+    assert source.count("<summary>Details and Diff</summary>") == 2
+    assert 'class="controls"' in source
+    assert 'id="expand-all"' in source and 'id="collapse-all"' in source
+    assert 'type="button">Expand all<' in source
+    assert 'type="button">Collapse all<' in source
+    assert source.count("same1234") == 2
+    assert "First &lt;b&gt;subject&lt;/b&gt;" in source
+    assert "<b>subject</b>" not in source
+    assert (
+        "<strong>Optional detail:</strong> Optional diff available in details."
+        in source
+    )
+    assert (
+        "<strong>Optional detail:</strong> Optional diff unavailable for this "
+        "commit." in source
+    )
+    assert "+added line" in source
+
+
+def test_packaged_template_zero_entries_has_no_controls_and_no_external_assets(
+    tmp_path,
+):
+    templates = Path(activity.__file__).resolve().parent / "templates"
+    template_source = (templates / "template.html").read_text(encoding="utf-8")
+    assert "<link" not in template_source
+    assert "<script src" not in template_source
+    assert "@import" not in template_source
+    assert "url(http" not in template_source
+    assert "<img" not in template_source
+
+    report = KuperOutput().generate_report(
+        [],
+        "Empty controls",
+        str(tmp_path / "emptycontrols.html"),
+        secret="empty-token-2802",
+    )
+    source = report.read_text(encoding="utf-8")
+
+    assert "<h1>Empty controls</h1>" in source
+    assert 'class="report-notice"' in source
+    assert "Coverage status:</strong>" in source
+    assert "<button" not in source
+    assert 'class="controls"' not in source
+    assert "<details" not in source
+    assert "if (expandAll && collapseAll)" in source
+
+
+def test_gaps_alert_only_built_for_incomplete_status_and_escaped(tmp_path):
+    templates = _templates(
+        tmp_path,
+        "<html><body><h1>{{ report_title }}</h1>"
+        "{{ report_gaps_alert }}{{ commits }}</body></html>",
+        commit_template="<article>{{ sha }}</article>",
+    )
+    token = "alert-gap-token-2701"
+    gap_text = f"GAP [stage] scope: reason - <b>{token}</b>"
+
+    complete = KuperOutput(template_dir=templates).generate_report(
+        [],
+        f"Complete {token}",
+        str(tmp_path / "complete-alert.html"),
+        report_meta={
+            "report_status": "complete",
+            "report_gaps": gap_text,
+            "report_period": "2026-12-22 – 2026-12-22",
+        },
+        secret=token,
+    )
+    complete_source = complete.read_text(encoding="utf-8")
+    assert "coverage-alert" not in complete_source
+    assert "Coverage gaps" not in complete_source
+    assert "GAP [" not in complete_source
+    assert token not in complete_source
+
+    incomplete = KuperOutput(template_dir=templates).generate_report(
+        [],
+        f"Incomplete {token}",
+        str(tmp_path / "incomplete-alert.html"),
+        report_meta={
+            "report_status": "incomplete",
+            "report_gaps": gap_text,
+        },
+        secret=token,
+    )
+    incomplete_source = incomplete.read_text(encoding="utf-8")
+    assert "coverage-alert" in incomplete_source
+    assert "Coverage gaps:" in incomplete_source
+    assert token not in incomplete_source
+    assert "<b>" not in incomplete_source
+    assert "GAP [stage] scope: reason - &lt;b&gt;***&lt;/b&gt;" in incomplete_source
+
+
+def test_packaged_template_footer_and_absence_of_scope_and_cutoff_tokens(tmp_path):
+    templates = Path(activity.__file__).resolve().parent / "templates"
+    template_source = (templates / "template.html").read_text(encoding="utf-8")
+    commit_source = (templates / "commit_template.html").read_text(encoding="utf-8")
+    for source in (template_source, commit_source):
+        assert "report_scope" not in source
+        assert "Scope:" not in source
+        assert "cut-off" not in source.lower()
+        assert "cutoff" not in source.lower()
+
+    report = KuperOutput().generate_report(
+        [_commit()],
+        "Footer report",
+        str(tmp_path / "footer.html"),
+        report_meta={
+            "report_status": "complete",
+            "report_period": "2026-12-22 – 2026-12-22",
+            "report_period_exact": ("2026-12-22 00:00:00 – 2026-12-23 00:00:00 UTC"),
+            "report_instance": "https://gitlab.example",
+            "report_account": "dev@example.com",
+            "report_detail": "optional diffs not requested",
+        },
+        secret="footer-token-2902",
+    )
+    source = report.read_text(encoding="utf-8")
+
+    footer = source.split('<footer class="tech-footer">', 1)[1].split("</footer>", 1)[0]
+    assert (
+        "<strong>Period (UTC):</strong> "
+        "2026-12-22 00:00:00 – 2026-12-23 00:00:00 UTC" in footer
+    )
+    assert "<strong>Instance:</strong> https://gitlab.example" in footer
+    assert "<strong>Account:</strong> dev@example.com" in footer
+    assert "<strong>Optional details:</strong> optional diffs not requested" in footer
+    assert "cut-off" not in source.lower()
+    assert "cutoff" not in source.lower()
+    assert "Scope:" not in source
+    assert ".tech-footer" in source
+    assert "font-size: .78rem" in source
+    assert "color: #57606a" in source
+
+
 def test_credential_assembled_only_after_escaping_is_refused(tmp_path):
     token = "a&b"
     templates = _templates(
         tmp_path,
         "<html><body><h1>{{ report_title }}</h1>"
-        "<p>{{ report_scope }}&amp;{{ report_status }}</p></body></html>",
+        "<p>{{ report_account }}&amp;{{ report_status }}</p></body></html>",
     )
     destination = tmp_path / "assembled.html"
 
@@ -279,7 +559,7 @@ def test_credential_assembled_only_after_escaping_is_refused(tmp_path):
             [],
             "Title",
             str(destination),
-            report_meta={"report_scope": "a", "report_status": "b"},
+            report_meta={"report_account": "a", "report_status": "b"},
             secret=token,
         )
 
@@ -580,9 +860,11 @@ def test_render_report_preserves_literal_polish_markup_and_slot_like_text(
         str(report_path),
         report_meta={
             "report_status": "complete",
-            "report_period": "2026-12-22 to 2026-12-22 (UTC)",
-            "report_scope": "instance https://gitlab.com; account dev@example.com",
-            "report_gaps": "None",
+            "report_period": "2026-12-22 – 2026-12-22",
+            "report_period_exact": ("2026-12-22 00:00:00 – 2026-12-23 00:00:00 UTC"),
+            "report_instance": "https://gitlab.com",
+            "report_account": "dev@example.com",
+            "report_gaps": "",
             "report_detail": "optional diffs available",
         },
     )
@@ -622,16 +904,20 @@ def test_generate_report_default_templates_do_not_depend_on_working_directory(
         report_path,
         report_meta={
             "report_status": "complete",
-            "report_period": "2026-04-19 to 2026-04-19 (UTC)",
-            "report_scope": "instance https://example; account dev@example.com",
-            "report_gaps": "None",
+            "report_period": "2026-04-19 – 2026-04-19",
+            "report_period_exact": ("2026-04-19 00:00:00 – 2026-04-20 00:00:00 UTC"),
+            "report_instance": "https://example",
+            "report_account": "dev@example.com",
+            "report_gaps": "",
             "report_detail": "optional diffs not requested",
         },
     )
 
     report = report_path.read_text(encoding="utf-8")
     assert "Coverage status:</strong> complete" in report
-    assert "2026-04-19 to 2026-04-19 (UTC)" in report
+    assert "Period:</strong> 2026-04-19 – 2026-04-19" in report
+    assert "2026-04-19 00:00:00 – 2026-04-20 00:00:00 UTC" in report
+    assert "Scope:" not in report
     assert "Diff omitted (report not requested)." in report
     assert "{{" not in report
 

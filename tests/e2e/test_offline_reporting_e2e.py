@@ -16,7 +16,8 @@ from conftest import (
     A,
     fixed_generation,
     header_after_title,
-    header_generated_date,
+    header_generated_timestamp,
+    header_region,
     html_reports,
     install_stub,
     make_result,
@@ -64,9 +65,10 @@ def test_complete_report_matches_between_terminal_and_html_without_credentials(
     assert len(reports) == 1
     html_report = reports[0].read_text(encoding="utf-8")
     assert "Coverage status:</strong> complete" in html_report
-    assert "2026-12-22 to 2026-12-22 (UTC)" in html_report
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in html_report
     assert "https://gitlab.example" in html_report
-    assert "team/repo@main" in html_report
+    assert "Scope:" not in html_report
+    assert "team/repo@main" not in html_report
     assert ROW_URL in html_report
     assert "aaaaaaaa" in html_report
     assert "Ship trustworthy reporting" in html_report
@@ -101,6 +103,7 @@ def test_verified_zero_with_report_writes_artifact_and_announces_path(
     assert f"Report generated: {reports[0]}" in out
     html_report = reports[0].read_text(encoding="utf-8")
     assert "Coverage status:</strong> complete" in html_report
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in html_report
     assert "No qualifying commits found within the verified scope." in html_report
     assert "GAP [" not in html_report
 
@@ -606,7 +609,8 @@ def test_html_only_walkthrough_identifies_period_scope_status_and_source_link(
     assert "Coverage status:</strong> complete" in html_report
     assert "https://gitlab.example" in html_report
     assert "dev@example.com" in html_report
-    assert "team/repo@main" in html_report
+    assert "Scope:" not in html_report
+    assert "team/repo@main" not in html_report
     assert "HTML walkthrough commit" in html_report
     assert "https://gitlab.example/team/repo/-/commit/" + sha("1") in html_report
     assert SECRET not in html_report
@@ -650,12 +654,12 @@ def test_omitted_end_cutoff_and_accepted_author_identities_match_terminal_and_ht
     assert "alias@work.example" in out
 
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
-    assert period_value in html_report
-    assert scope_value in html_report
-    assert "alias@work.example" in html_report
-    assert (
-        period_value in html_report.split("</title>")[0] or period_value in html_report
-    )
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in html_report
+    assert "Scope:" not in html_report
+    assert scope_value not in html_report
+    assert "alias@work.example" not in html_report
+    assert "<strong>Account:</strong> dev@example.com" in html_report
+    assert "<strong>Instance:</strong> https://gitlab.example" in html_report
     assert SECRET not in html_report
 
 
@@ -726,28 +730,349 @@ def test_report_rows_match_expected_distinct_commits_across_repositories(
     assert html_report.count("Second subject") == 1
     assert html_report.count("2026-12-22 09:00") == 2
     assert html_report.count("<strong>Branch:</strong> main") == 2
-    assert period_value in html_report
-    assert scope_value in html_report
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in html_report
+    assert "Scope:" not in html_report
+    assert scope_value not in html_report
+    assert "team/one@main" not in html_report and "team/two@main" not in html_report
     assert "Coverage status:</strong> complete" in html_report
     assert SECRET not in html_report
 
 
-def test_header_notice_and_generation_date_for_explicit_end(
+def test_technical_footer_shows_exact_utc_period_instance_account_and_details(
+    monkeypatch, tmp_path, capsys
+):
+    install_stub(
+        monkeypatch,
+        make_result([make_row()], detail="not_requested"),
+    )
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    footer_start = html_report.index('<footer class="tech-footer">')
+    assert html_report.index("</header>") < footer_start
+    assert html_report.index("</main>") < footer_start
+    footer = html_report[footer_start:].split("</footer>", 1)[0]
+    assert (
+        "<strong>Period (UTC):</strong> "
+        "2026-12-22 00:00:00 – 2026-12-23 00:00:00 UTC" in footer
+    )
+    assert "<strong>Instance:</strong> https://gitlab.example" in footer
+    assert "<strong>Account:</strong> dev@example.com" in footer
+    assert "<strong>Optional details:</strong> optional diffs not requested" in footer
+    assert "cut-off" not in html_report.lower()
+    assert "cutoff" not in html_report.lower()
+    assert ".tech-footer" in html_report
+    assert "font-size: .78rem" in html_report
+    assert "color: #57606a" in html_report
+
+
+@pytest.mark.parametrize(
+    "cutoff, expected_boundary",
+    [
+        ("2026-12-22T11:15:30+00:00", "2026-12-22 11:15:30 UTC (run start)"),
+        (
+            "2026-12-22T11:15:30.123456+00:00",
+            "2026-12-22 11:15:30.123456 UTC (run start)",
+        ),
+    ],
+)
+def test_technical_footer_omitted_end_shows_run_start_without_cutoff_tokens(
+    monkeypatch, tmp_path, capsys, cutoff, expected_boundary
+):
+    result = make_result([make_row()])
+    result["period"] = {
+        "start": "2026-12-22",
+        "end": "2026-12-22",
+        "start_at": "2026-12-22T00:00:00+00:00",
+        "end_at": None,
+        "cutoff": cutoff,
+    }
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-23 00:05 UTC")
+
+    run_cli(monkeypatch, tmp_path, "--report", end_date=None)
+
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in header
+    assert header_generated_timestamp(html_report) == "2026-12-23 00:05 UTC"
+    footer = html_report.split('<footer class="tech-footer">', 1)[1].split(
+        "</footer>", 1
+    )[0]
+    assert (
+        "<strong>Period (UTC):</strong> "
+        f"2026-12-22 00:00:00 – {expected_boundary}" in footer
+    )
+    assert "cut-off" not in html_report.lower()
+    assert "cutoff" not in html_report.lower()
+
+
+def test_report_omits_scope_listings_with_configured_excludes(
+    monkeypatch, tmp_path, capsys
+):
+    result = make_result([make_row()])
+    result["scope"].update(
+        {
+            "excludes": ["archive/old"],
+            "projects": ["team/repo", "archive/old"],
+            "pairs": ["team/repo@main", "archive/old@main"],
+            "aliases": ["alias@work.example"],
+            "authors": ["dev@example.com", "alias@work.example"],
+        }
+    )
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22 12:00 UTC")
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    assert "Report scope:" in out
+    assert "excludes archive/old" in out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Scope:" not in html_report
+    assert "excludes" not in html_report.lower()
+    assert "archive/old" not in html_report
+    assert "alias@work.example" not in html_report
+    assert "team/repo@main" not in html_report
+    assert "archive/old@main" not in html_report
+    assert "authors dev@example.com" not in html_report
+    assert "<h2>team/repo</h2>" in html_report
+    assert "cut-off" not in html_report.lower()
+    assert "cutoff" not in html_report.lower()
+
+
+def test_commit_entries_preserve_grouping_labels_collapsed_details_and_offline_controls(
+    monkeypatch, tmp_path, capsys
+):
+    result = make_result(
+        [
+            make_row(
+                sha="1" * 40,
+                short_sha="same1234",
+                repo_name="team/one",
+                branch="main",
+                date="2026-12-22 09:00",
+                message="First <b>subject</b>",
+                url="https://gitlab.example/team/one/-/commit/1111",
+                diff="+available diff line",
+                detail="available",
+            ),
+            make_row(
+                sha="2" * 40,
+                short_sha="same1234",
+                repo_name="team/two",
+                branch="feature/x",
+                date="2026-12-22 10:00",
+                message="Second subject",
+                url="https://gitlab.example/team/two/-/commit/2222",
+                detail="unavailable",
+            ),
+        ],
+        detail="available",
+    )
+    install_stub(monkeypatch, result)
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert html_report.count("<h2>team/one</h2>") == 1
+    assert html_report.count("<h2>team/two</h2>") == 1
+    assert (
+        html_report.count('href="https://gitlab.example/team/one/-/commit/1111"') == 1
+    )
+    assert (
+        html_report.count('href="https://gitlab.example/team/two/-/commit/2222"') == 1
+    )
+    assert "First &lt;b&gt;subject&lt;/b&gt;" in html_report
+    assert "<b>subject</b>" not in html_report
+    assert html_report.count("same1234") == 2
+    assert "2026-12-22 09:00" in html_report
+    assert "2026-12-22 10:00" in html_report
+    assert "<strong>Branch:</strong> main" in html_report
+    assert "<strong>Branch:</strong> feature/x" in html_report
+    assert (
+        "Optional detail:</strong> Optional diff available in details." in html_report
+    )
+    assert (
+        "Optional detail:</strong> Optional diff unavailable for this commit."
+        in html_report
+    )
+    assert html_report.count('<details class="commit-details">') == 2
+    assert "<details open" not in html_report
+    assert html_report.count("<summary>Details and Diff</summary>") == 2
+    assert 'type="button">Expand all<' in html_report
+    assert 'type="button">Collapse all<' in html_report
+    assert "if (expandAll && collapseAll)" in html_report
+    assert "+available diff line" in html_report
+    assert "<link" not in html_report
+    assert "<script src" not in html_report
+    assert "@import" not in html_report
+    assert "url(http" not in html_report
+
+
+def test_complete_report_has_no_gaps_markup_anywhere(monkeypatch, tmp_path, capsys):
+    install_stub(monkeypatch, make_result([make_row()]))
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
+    assert "Coverage status:</strong> complete" in header
+    assert 'class="coverage-alert"' not in html_report
+    assert "Coverage gaps" not in html_report
+    assert "GAP [" not in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+
+
+def test_verified_zero_report_has_no_gaps_alert_or_detail_controls(
+    monkeypatch, tmp_path, capsys
+):
+    install_stub(monkeypatch, make_result([]))
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
+    assert "Coverage status:</strong> complete" in header
+    assert "No qualifying commits found within the verified scope." in html_report
+    assert 'class="coverage-alert"' not in html_report
+    assert "Coverage gaps" not in html_report
+    assert "<button" not in html_report
+    assert "<details" not in html_report
+    assert "Coverage status:</strong> incomplete" not in html_report
+
+
+@pytest.mark.parametrize("with_rows", [True, False])
+def test_incomplete_report_shows_prominent_gaps_alert_near_header_and_exits_one(
+    monkeypatch, tmp_path, capsys, with_rows
+):
+    gap = {
+        "stage": "push evidence",
+        "scope": "team/repo@main event 9",
+        "reason": "unverified push range",
+        "description": "Compare timed out and no targeted merge request resolved it.",
+    }
+    commits = [make_row()] if with_rows else []
+    install_stub(monkeypatch, make_result(commits, status="incomplete", gaps=[gap]))
+
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
+    assert "Coverage status:</strong> incomplete" in header
+    alert_start = html_report.index('class="coverage-alert"')
+    assert html_report.index("</header>") < alert_start
+    assert alert_start < html_report.index("<footer")
+    alert_end = html_report.index("</section>", alert_start)
+    alert = html_report[alert_start:alert_end]
+    assert "Coverage gaps:" in alert
+    assert "GAP [push evidence] team/repo@main event 9: unverified push range" in alert
+    assert "Compare timed out" in alert
+    assert "No qualifying commits found within the verified scope." not in html_report
+    if with_rows:
+        assert "Ship trustworthy reporting" in html_report
+    else:
+        assert "<details" not in html_report
+        assert "<button" not in html_report
+
+
+def test_gap_alert_escapes_markup_and_redacts_configured_credential(
+    monkeypatch, tmp_path, capsys
+):
+    gap = {
+        "stage": "push evidence",
+        "scope": "team/repo@main event 9",
+        "reason": "unverified push range",
+        "description": f"excerpt {SECRET} <script>alert(1)</script>",
+    }
+    install_stub(monkeypatch, make_result([], status="incomplete", gaps=[gap]))
+
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
+    assert "Coverage status:</strong> incomplete" in header
+    assert SECRET not in html_report
+    assert "<script>alert(1)</script>" not in html_report
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_report
+    assert "***" in html_report
+
+
+def test_header_notice_and_generation_timestamp_for_explicit_end(
     monkeypatch, tmp_path, capsys
 ):
     install_stub(monkeypatch, make_result([make_row()]))
-    fixed_generation(monkeypatch, "2026-12-23")
+    fixed_generation(monkeypatch, "2026-12-23 18:45 UTC")
 
     run_cli(monkeypatch, tmp_path, "--report", end_date="2026-12-22")
 
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
     assert header_after_title(html_report) == NOTICE_PL
     assert html_report.index("</h1>") < html_report.index("<details")
-    assert "Period:</strong> 2026-12-22 to 2026-12-22 (UTC)" in html_report
-    assert header_generated_date(html_report) == "2026-12-23"
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in header
+    assert "Generated (UTC):</strong> 2026-12-23 18:45 UTC" in header
+    assert "<strong>Account:</strong> dev@example.com" in header
+    assert "Coverage status:</strong> complete" in header
+    assert header_generated_timestamp(html_report) == "2026-12-23 18:45 UTC"
 
 
-def test_header_notice_and_cutoff_for_omitted_end(monkeypatch, tmp_path, capsys):
+def test_redesigned_header_shows_notice_account_iso_period_generation_and_english_chrome(
+    monkeypatch, tmp_path, capsys
+):
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    start = (today - datetime.timedelta(days=2)).isoformat()
+    end = (today - datetime.timedelta(days=1)).isoformat()
+    end_at = (datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).isoformat()
+    result = make_result([make_row(date=f"{start} 09:00")])
+    result["period"] = {
+        "start": start,
+        "end": end,
+        "start_at": f"{start}T00:00:00+00:00",
+        "end_at": f"{end_at}T00:00:00+00:00",
+        "cutoff": f"{end_at}T00:00:00+00:00",
+    }
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-23 04:05 UTC")
+
+    run_cli(monkeypatch, tmp_path, "--report", start_date=start, end_date=end)
+
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
+
+    assert header_after_title(html_report) == NOTICE_PL
+    assert html_report.count(NOTICE_PL) == 1
+    assert "<strong>Account:</strong> dev@example.com" in header
+    assert f"<strong>Period:</strong> {start} – {end}" in header
+    assert "<strong>Generated (UTC):</strong> 2026-12-23 04:05 UTC" in header
+    assert "<strong>Coverage status:</strong> complete" in header
+    assert header_generated_timestamp(html_report) == "2026-12-23 04:05 UTC"
+    for english_label in (
+        "Coverage status:",
+        "Generated (UTC):",
+        "Period:",
+        "Account:",
+    ):
+        assert english_label in header
+    for polish_label in (
+        "Status pokrycia",
+        "Wygenerowano",
+        "Okres",
+        "Konto",
+        "Rozwiń",
+        "Zwiń",
+    ):
+        assert polish_label not in html_report
+    without_notice = html_report.replace(NOTICE_PL, "")
+    assert not re.search(r"[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]", without_notice)
+
+
+def test_header_notice_and_omitted_end_for_omitted_end(monkeypatch, tmp_path, capsys):
     result = make_result([make_row()])
     result["period"] = {
         "start": "2026-12-22",
@@ -757,19 +1082,18 @@ def test_header_notice_and_cutoff_for_omitted_end(monkeypatch, tmp_path, capsys)
         "cutoff": "2026-12-22T11:15:30+00:00",
     }
     install_stub(monkeypatch, result)
-    fixed_generation(monkeypatch, "2026-12-22")
+    fixed_generation(monkeypatch, "2026-12-22 12:30 UTC")
 
     run_cli(monkeypatch, tmp_path, "--report", end_date=None)
 
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
     assert header_after_title(html_report) == NOTICE_PL
-    assert (
-        "2026-12-22 00:00 to 2026-12-22 11:15:30 UTC (run-start cutoff)" in html_report
-    )
-    assert header_generated_date(html_report) == "2026-12-22"
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in header
+    assert header_generated_timestamp(html_report) == "2026-12-22 12:30 UTC"
 
 
-def test_header_keeps_cutoff_date_and_generation_date_separate_across_utc_midnight(
+def test_header_keeps_effective_end_date_and_generation_date_separate_across_utc_midnight(
     monkeypatch, tmp_path, capsys
 ):
     result = make_result([make_row()])
@@ -781,35 +1105,35 @@ def test_header_keeps_cutoff_date_and_generation_date_separate_across_utc_midnig
         "cutoff": "2026-12-22T23:59:59+00:00",
     }
     install_stub(monkeypatch, result)
-    fixed_generation(monkeypatch, "2026-12-23")
+    fixed_generation(monkeypatch, "2026-12-23 00:05 UTC")
 
     run_cli(monkeypatch, tmp_path, "--report", end_date=None)
 
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
     assert header_after_title(html_report) == NOTICE_PL
-    assert (
-        "Period:</strong> 2026-12-22 00:00 to 2026-12-22 23:59:59 UTC "
-        "(run-start cutoff)" in html_report
-    )
-    assert header_generated_date(html_report) == "2026-12-23"
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in header
+    assert header_generated_timestamp(html_report) == "2026-12-23 00:05 UTC"
+    assert "Generated (UTC):</strong> 2026-12-23 00:05 UTC" in header
 
 
 def test_verified_empty_report_has_notice_and_generation_date_header(
     monkeypatch, tmp_path, capsys
 ):
     install_stub(monkeypatch, make_result([]))
-    fixed_generation(monkeypatch, "2026-12-23")
+    fixed_generation(monkeypatch, "2026-12-23 09:15 UTC")
 
     run_cli(monkeypatch, tmp_path, "--report", end_date="2026-12-22")
 
     reports = html_reports(tmp_path)
     assert len(reports) == 1
     html_report = reports[0].read_text(encoding="utf-8")
+    header = header_region(html_report)
     assert header_after_title(html_report) == NOTICE_PL
-    assert "Period:</strong> 2026-12-22 to 2026-12-22 (UTC)" in html_report
-    assert header_generated_date(html_report) == "2026-12-23"
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in header
+    assert header_generated_timestamp(html_report) == "2026-12-23 09:15 UTC"
     assert "No qualifying commits found within the verified scope." in html_report
-    assert "Coverage status:</strong> complete" in html_report
+    assert "Coverage status:</strong> complete" in header
     assert "<details" not in html_report
 
 
@@ -1131,8 +1455,8 @@ def test_fractional_utc_cutoff_is_preserved_in_terminal_and_html(
     )
     assert period_line.split("Report period: ", 1)[1] == expected_period
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
-    assert f"Period:</strong> {expected_period}" in html_report
-    assert header_generated_date(html_report) == "2026-12-22"
+    assert "Period:</strong> 2026-12-22 – 2026-12-22" in html_report
+    assert header_generated_timestamp(html_report) == "2026-12-22 00:00 UTC"
 
 
 # --- 007 verify branch-creation pushes: CLI/HTML disclosure parity ----------

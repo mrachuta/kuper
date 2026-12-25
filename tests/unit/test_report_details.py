@@ -280,3 +280,66 @@ def test_reporting_omitted_makes_no_diff_calls_for_multiple_commits():
     assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
     assert all(row["detail"] == "not_requested" for row in result["commits"])
     assert not any(path.endswith("/diff") for path in gitlab.paths())
+
+
+def test_rendered_report_preserves_optional_detail_states_grouping_and_controls(
+    tmp_path,
+):
+    rows = [
+        {
+            "repo_name": "team/one",
+            "branch": "main",
+            "date": "2026-12-22 09:00",
+            "short_sha": "aaaa1111",
+            "message": "First subject",
+            "url": "https://gitlab.example/team/one/-/commit/1",
+            "diff": "",
+            "detail": "not_requested",
+        },
+        {
+            "repo_name": "team/one",
+            "branch": "main",
+            "date": "2026-12-22 09:30",
+            "short_sha": "bbbb2222",
+            "message": "Second subject",
+            "url": "https://gitlab.example/team/one/-/commit/2",
+            "diff": "+available line",
+            "detail": "available",
+        },
+        {
+            "repo_name": "team/two",
+            "branch": "feature/x",
+            "date": "2026-12-22 10:00",
+            "short_sha": "cccc3333",
+            "message": "Third subject",
+            "url": "https://gitlab.example/team/two/-/commit/3",
+            "diff": "",
+            "detail": "unavailable",
+        },
+    ]
+
+    report_path = kuper.KuperOutput().generate_report(
+        rows,
+        "Detail states",
+        str(tmp_path / "details.html"),
+        secret="detail-token-2803",
+    )
+    source = report_path.read_text(encoding="utf-8")
+
+    assert source.count("<h2>team/one</h2>") == 1
+    assert source.count("<h2>team/two</h2>") == 1
+    assert source.count('<details class="commit-details">') == 3
+    assert "<details open" not in source
+    assert source.count("<summary>Details and Diff</summary>") == 3
+    assert "Diff omitted (report not requested)." in source
+    assert "Optional diff available in details." in source
+    assert "Optional diff unavailable for this commit." in source
+    assert 'type="button">Expand all<' in source
+    assert 'type="button">Collapse all<' in source
+
+    blocks = source.split('<article class="commit">')
+    assert len(blocks) == 4
+    assert "Diff omitted (report not requested)." in blocks[1]
+    assert "+available line" in blocks[2]
+    assert "+available line" not in blocks[1]
+    assert "Optional diff unavailable for this commit." in blocks[3]

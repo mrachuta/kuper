@@ -120,14 +120,20 @@ def install_stub(monkeypatch, result):
     )
 
 
-def run_cli(monkeypatch, tmp_path, *extra, end_date="2026-12-22"):
+def run_cli(
+    monkeypatch,
+    tmp_path,
+    *extra,
+    start_date="2026-12-22",
+    end_date="2026-12-22",
+):
     monkeypatch.chdir(tmp_path)
     argv = [
         "kuper",
         "--instance",
         "https://gitlab.example",
         "--start-date",
-        "2026-12-22",
+        start_date,
     ]
     if end_date is not None:
         argv.extend(["--end-date", end_date])
@@ -160,10 +166,16 @@ NOTICE_PL = (
 )
 
 
-def fixed_generation(monkeypatch, iso_date):
+def fixed_generation(monkeypatch, timestamp):
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", timestamp):
+        timestamp = f"{timestamp} 00:00 UTC"
     monkeypatch.setattr(
-        kuper_cli, "utc_generation_date", lambda now=None: iso_date, raising=False
+        kuper_cli, "utc_generation_timestamp", lambda now=None: timestamp, raising=False
     )
+
+
+def header_region(html_report):
+    return html_report.split("</header>", 1)[0]
 
 
 def header_after_title(html_report):
@@ -172,9 +184,10 @@ def header_after_title(html_report):
     return match.group(1) if match else None
 
 
-def header_generated_date(html_report):
+def header_generated_timestamp(html_report):
     match = re.search(
-        r"<strong>Generated \(UTC\):</strong>\s*(\d{4}-\d{2}-\d{2})",
+        r"<strong>Generated \(UTC\):</strong>\s*"
+        r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC)",
         html_report,
     )
     return match.group(1) if match else None

@@ -482,13 +482,35 @@ def _check_report_artifact(
         raise h.LiveCheckError(
             "report coverage status does not agree with the terminal"
         )
-    period = summary.period or ""
-    if not period or period not in report_html:
-        raise h.LiveCheckError("report period does not agree with the terminal")
-    if window.start_label not in report_html or window.end_label not in report_html:
-        raise h.LiveCheckError("report does not show the effective UTC period")
+    expected_terminal_period = f"{window.start_label} to {window.end_label} (UTC)"
+    if summary.period != expected_terminal_period:
+        raise h.LiveCheckError(
+            "terminal report period does not agree with the selected UTC window"
+        )
+    expected_header_period = (
+        f"<strong>Period:</strong> {window.start_label} – {window.end_label}"
+    )
+    if expected_header_period not in report_html:
+        raise h.LiveCheckError(
+            "report header period does not agree with the selected UTC window"
+        )
+    end_boundary = (window.end_date + datetime.timedelta(days=1)).isoformat()
+    expected_footer_period = (
+        f"<strong>Period (UTC):</strong> "
+        f"{window.start_label} 00:00:00 – {end_boundary} 00:00:00 UTC"
+    )
+    if expected_footer_period not in report_html:
+        raise h.LiveCheckError(
+            "report technical footer period does not agree with the selected UTC window"
+        )
+    if '<div class="commit">' in report_html:
+        raise h.LiveCheckError("report contains superseded commit markup")
     effective_rows = h.reconcile_report_rows(summary, report_html)
     summary.rows = effective_rows
+    if report_html.count('<article class="commit">') != len(effective_rows):
+        raise h.LiveCheckError(
+            "report commit markup does not agree with the resolved rows"
+        )
     for row in summary.rows:
         if not row.short_sha or row.short_sha not in report_html:
             raise h.LiveCheckError("a terminal commit row is missing from the report")
@@ -1153,6 +1175,77 @@ def test_cli_accepts_end_date_in_real_subprocess(tmp_path):
     assert "Error: date must be YYYY-MM-DD" not in result.stderr
     assert "Error: end-date must be on or after start-date" not in result.stderr
     assert "Error: Could not fetch user profile" in result.stderr
+
+
+@pytest.mark.e2e
+def test_report_artifact_check_accepts_redesigned_layout_period_and_footer(tmp_path):
+    from kuper.gitlab_activity import KuperOutput
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sha = "a" * 40
+    url = f"https://gitlab.example/team/repo/-/commit/{sha}"
+    report_file = run_dir / "commit_report_dev_1.html"
+    rows = [
+        {
+            "sha": sha,
+            "short_sha": sha[:8],
+            "repo_name": "team/repo",
+            "branch": "main",
+            "date": "2026-12-23 10:00",
+            "message": "Qualifying commit",
+            "url": url,
+            "diff": "",
+            "detail": "not_requested",
+        }
+    ]
+    report_meta = {
+        "report_status": "complete",
+        "report_status_class": "ok",
+        "report_period": "2026-12-23 – 2026-12-23",
+        "report_period_exact": "2026-12-23 00:00:00 – 2026-12-24 00:00:00 UTC",
+        "report_generated": "2026-12-24 12:00 UTC",
+        "report_account": "dev@example.com",
+        "report_instance": "https://gitlab.example",
+        "report_detail": "optional diffs not requested",
+        "report_zero": "",
+        "report_gaps": "",
+    }
+    KuperOutput().generate_report(
+        rows,
+        "Commit Report for dev@example.com - Period: 2026-12-23 to 2026-12-23",
+        str(report_file),
+        report_meta=report_meta,
+        secret="artifact-token-0001",
+    )
+    summary = h.TerminalSummary(
+        period="2026-12-23 to 2026-12-23 (UTC)",
+        coverage_status="complete",
+        report_path=str(report_file),
+        rows=(),
+        gaps=(),
+        verified_zero=False,
+        report_urls=(url,),
+    )
+    guarded = h.GuardedRun(returncode=0, installed=True, violation=False)
+    window = h.ReportingWindow(datetime.date(2026, 12, 23), datetime.date(2026, 12, 23))
+    tokens = [h.Secret("artifact-token-0001")]
+
+    report_html = _check_report_artifact(guarded, summary, run_dir, window, tokens)
+
+    assert '<article class="commit">' in report_html
+    assert "<strong>Period:</strong> 2026-12-23 – 2026-12-23" in report_html
+    assert (
+        "<strong>Period (UTC):</strong> "
+        "2026-12-23 00:00:00 – 2026-12-24 00:00:00 UTC" in report_html
+    )
+
+    legacy_markup = report_html.replace(
+        '<article class="commit">', '<div class="commit">'
+    ).replace("</article>", "</div>")
+    report_file.write_text(legacy_markup, encoding="utf-8")
+    with pytest.raises(h.LiveCheckError):
+        _check_report_artifact(guarded, summary, run_dir, window, tokens)
 
 
 # --- Read-only live smoke (operator-owned; run only with approval) ---------
@@ -2027,7 +2120,7 @@ def test_live_e2e_explicit_alias_configuration(sandbox_run, tmp_path):
             raise h.LiveCheckError(
                 "verified-zero report lacks the exact empty-result message"
             )
-        if '<div class="commit">' in zero_html:
+        if '<article class="commit">' in zero_html:
             raise h.LiveCheckError("verified-zero report contains commit rows")
 
 

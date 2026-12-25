@@ -254,6 +254,11 @@ def test_main_report_flow_passes_status_and_rows_to_report_generation(
         ],
     )
     install_cli_service(monkeypatch, _result([_row(start=start_date)]))
+    monkeypatch.setattr(
+        kuper_cli,
+        "utc_generation_timestamp",
+        lambda now=None: "2026-12-22 12:34 UTC",
+    )
 
     called = {"print_console_output": False, "report": None}
 
@@ -283,8 +288,81 @@ def test_main_report_flow_passes_status_and_rows_to_report_generation(
     assert output_filename.startswith("commit_report_devuser_")
     assert output_filename.endswith(".html")
     assert report_meta["report_status"] == "complete"
-    assert "report_period" in report_meta and "report_scope" in report_meta
+    assert report_meta["report_period"] == "2026-12-22 – 2026-12-22"
+    assert report_meta["report_generated"] == "2026-12-22 12:34 UTC"
+    assert report_meta["report_account"] == "dev@example.com"
+    assert report_meta["report_period_exact"] == (
+        "2026-12-22 00:00:00 – 2026-12-23 00:00:00 UTC"
+    )
+    assert report_meta["report_instance"] == "https://gitlab.com"
+    assert "report_scope" not in report_meta
     assert "Report generated:" in capsys.readouterr().out
+
+
+def test_report_metadata_carries_footer_fields_and_omits_scope(
+    monkeypatch, tmp_path, capsys
+):
+    _fix_report_clock(
+        monkeypatch,
+        datetime.datetime(2026, 12, 22, 12, 0, tzinfo=datetime.timezone.utc),
+    )
+    monkeypatch.setattr(
+        kuper_cli,
+        "utc_generation_timestamp",
+        lambda now=None: "2026-12-22 12:34 UTC",
+    )
+    monkeypatch.chdir(tmp_path)
+    result = _result([_row()])
+    result["scope"].update(
+        {
+            "excludes": ["archive/old"],
+            "aliases": ["alias@work.example"],
+            "authors": ["dev@example.com", "alias@work.example"],
+            "pairs": ["team/repo@main"],
+            "projects": ["team/repo"],
+        }
+    )
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            "2026-12-22",
+            "--end-date",
+            "2026-12-22",
+            "--report",
+        ],
+    )
+    install_cli_service(monkeypatch, result, token="meta-token-2901")
+    captured = {}
+
+    def fake_generate_report(
+        self, commits, report_title, output_filename, report_meta=None, secret=None
+    ):
+        captured["meta"] = report_meta
+        captured["title"] = report_title
+        return tmp_path / output_filename
+
+    monkeypatch.setattr(kuper_cli.KuperOutput, "generate_report", fake_generate_report)
+
+    kuper_cli.main()
+
+    meta = captured["meta"]
+    assert "report_scope" not in meta
+    assert meta["report_period"] == "2026-12-22 – 2026-12-22"
+    assert meta["report_period_exact"] == (
+        "2026-12-22 00:00:00 – 2026-12-23 00:00:00 UTC"
+    )
+    assert meta["report_instance"] == "https://gitlab.com"
+    assert meta["report_account"] == "dev@example.com"
+    assert meta["report_detail"] == "optional diffs not requested"
+    assert meta["report_generated"] == "2026-12-22 12:34 UTC"
+    assert "report_gaps" in meta
+    assert "cut-off" not in captured["title"].lower()
+    assert "cutoff" not in captured["title"].lower()
 
 
 def test_main_passes_period_end_date_to_service_and_report_title(monkeypatch, tmp_path):

@@ -2103,13 +2103,16 @@ class KuperOutput:
             "report_status": "",
             "report_status_class": "",
             "report_period": "",
-            "report_scope": "",
-            "report_gaps": "None",
+            "report_period_exact": "",
+            "report_generated": "",
+            "report_account": "",
+            "report_instance": "",
             "report_detail": "",
             "report_zero": "",
-            "report_generated": "",
+            "report_gaps": "",
         }
         meta.update(report_meta or {})
+        meta.pop("report_scope", None)
         if "report_status_class" not in (report_meta or {}):
             meta["report_status_class"] = (
                 "alert" if meta.get("report_status") == "incomplete" else "ok"
@@ -2122,12 +2125,32 @@ class KuperOutput:
                 '    <button id="collapse-all" type="button">Collapse all</button>\n'
                 "  </div>"
             )
+        gaps_alert_html = ""
+        if meta.get("report_status_class") == "alert":
+            gap_lines = [
+                line.strip()
+                for line in str(meta.get("report_gaps") or "").splitlines()
+                if line.strip()
+            ]
+            gap_items = "\n".join(
+                "      <li>{}</li>".format(
+                    html.escape(redact_secret_text(line, secret), quote=True)
+                )
+                for line in gap_lines
+            )
+            gaps_alert_html = (
+                '  <section class="coverage-alert" role="alert">\n'
+                "    <h2>Coverage gaps:</h2>\n"
+                + (f"    <ul>\n{gap_items}\n    </ul>\n" if gap_lines else "")
+                + "  </section>"
+            )
         values = {
             "report_title": html.escape(
                 redact_secret_text(report_title, secret), quote=True
             ),
             "commits": "\n".join(blocks),
             "report_controls": controls_html,
+            "report_gaps_alert": gaps_alert_html,
         }
         for key, value in meta.items():
             if key not in values:
