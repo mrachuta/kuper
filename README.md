@@ -9,6 +9,7 @@ kuper - a python script that collects users' commit history and detailed commit 
 - [Technologies](#technologies)
 - [Setup](#setup)
 - [Usage](#usage)
+- [Testing](#testing)
 - [Thanks](#thanks)
 
 ## General info
@@ -67,6 +68,15 @@ optional arguments:
 ```
 
 Exit codes: `0` for a complete report with verified matches or a verified zero-match result; `1` for incomplete coverage or invalid input/output errors. An HTML report path is printed only after the file was written successfully.
+
+## Testing
+
+Default `pytest` runs the offline suite only: `pyproject.toml` deselects `live_e2e_readonly` and `live_e2e` in `addopts`, and the existing offline `e2e` loopback subprocess case remains part of it. Both live groups independently require `KUPER_RUN_LIVE_E2E=1` in the process environment and otherwise skip before reading credentials, starting a child process or making a request.
+
+- `live_e2e_readonly`: one installed-CLI `kuper --report` smoke check with a GET-only child guard. It uses `API_TEST_TOKEN` and optionally `KUPER_E2E_READONLY_DATE` (`YYYY-MM-DD`, default previous UTC day).
+- `live_e2e`: six sandbox cases in `mrachuta-public/kuper-e2e` on `https://gitlab.com`. It requires `API_TEST_TOKEN` (primary collection actor), `API_E2E_TEST_SA_TOKEN` (setup/teardown actor), `KUPER_E2E_SANDBOX_PROJECT=mrachuta-public/kuper-e2e`, an independently confirmed `KUPER_E2E_SANDBOX_PROJECT_ID`, `KUPER_E2E_AUTHOR_EMAIL` for the alias case, and operator-managed SSH aliases `kuper-e2e-primary` / `kuper-e2e-setup` with pinned GitLab.com host keys. Writes are confined to run-owned temporary branches and merge requests in that sandbox; teardown closes run-owned MRs and removes run-owned branches.
+
+Live execution is operator-owned after convergence and requires explicit approval; do not run either live group during agent delivery. The operator-only commands, offline verification gates and safety boundaries are documented in [`specs/006-automated-live-e2e/quickstart.md`](specs/006-automated-live-e2e/quickstart.md) and [`specs/006-automated-live-e2e/contracts/live-e2e.md`](specs/006-automated-live-e2e/contracts/live-e2e.md).
 
 ## Thanks
 

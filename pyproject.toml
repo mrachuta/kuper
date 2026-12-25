@@ -39,10 +39,11 @@ kuper = ["templates/*.html"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = '-m "not live_e2e"'
+addopts = '-m "not live_e2e_readonly and not live_e2e"'
 markers = [
     "e2e: offline end-to-end tests for kuper CLI against a mocked or loopback GitLab",
-    "live_e2e: opt-in live GitLab E2E tests (write/delete branches and MRs); require KUPER_RUN_LIVE_E2E=1 and are excluded by default",
+    "live_e2e_readonly: opt-in read-only live GitLab E2E smoke check; requires KUPER_RUN_LIVE_E2E=1 and is excluded by default",
+    "live_e2e: opt-in live GitLab E2E tests (write/delete run-owned branches and MRs in the sandbox); require KUPER_RUN_LIVE_E2E=1 and are excluded by default; a case has at most one live marker",
 ]
 
 

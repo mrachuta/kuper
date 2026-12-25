@@ -1,0 +1,33 @@
+# Contract: Live E2E Operator Interface
+
+## Selection and inputs
+
+| Input | Contract |
+| --- | --- |
+| Default `pytest` | `addopts = '-m "not live_e2e_readonly and not live_e2e"'`; existing `e2e` stays offline. A case has at most one live marker. |
+| `live_e2e_readonly` | One installed KUPer `--report` subprocess check. No sandbox setup or write credentials needed for execution. |
+| `KUPER_E2E_READONLY_DATE` | Optional environment-only UTC date (`YYYY-MM-DD`), used as both start and end of the read-only run. Defaults to the previous UTC day from one clock snapshot. Reject invalid, future or out-of-lookback input before network activity. Ignored in sandbox mode. |
+| `live_e2e` | Six sandbox cases, no more than seven. Serial execution only. |
+| `KUPER_RUN_LIVE_E2E` | Process environment only; exact string `1` enables selected live tests. Any other input skips them before credentials or I/O. |
+| `API_TEST_TOKEN` | Process environment, otherwise project-root `.env`. Read-only collection credential for the smoke run; for sandbox execution use a separate sandbox-authorized primary account credential that also permits creating the squash MR. A present blank override is missing, not permission to fall back. |
+| `API_E2E_TEST_SA_TOKEN` | Same precedence. Sandbox setup/merge/teardown actor, distinct from the primary account. Any configured value is checked for exposure, never required for the smoke, and never passed to its child. |
+| `KUPER_E2E_SANDBOX_PROJECT` | Process environment only. Exact literal `mrachuta-public/kuper-e2e` on `https://gitlab.com`. No URL, normalization, redirects, alternate host or other path accepted. |
+| `KUPER_E2E_SANDBOX_PROJECT_ID` | Process environment only. Nonsecret, independently operator-confirmed positive decimal project ID. The exact-path and numeric-ID lookups must agree on ID and `path_with_namespace`; do not set it by auto-accepting the live path lookup. Writers use the confirmed numeric ID. |
+| `KUPER_E2E_AUTHOR_EMAIL` | Process environment only. Operator-confirmed alias distinct from the primary email, required for the sandbox configuration case. |
+
+Use the existing GitLab.com origin for both groups. Read `.env` as data after gating, never source it as shell code. Never report values or let untrusted dotenv contents override the gate or destination. Use project-scoped permissions where available and distinct identities for setup-only Activity. An offline-shaped command still does not authorize live actions until an operator deliberately invokes the live selector after convergence.
+
+For literal Git pushes, require operator-managed SSH host aliases `kuper-e2e-primary` and `kuper-e2e-setup`, tied to the designated accounts and pinned GitLab.com host keys. The harness must constrain effective SSH destination to GitLab.com with host-key verification, no proxy/URL rewriting or inherited Git hooks, explicit run-owned branch refspecs, no force and no API tokens in Git. REST uses `PRIVATE-TOKEN` only. If an identity or required capability cannot be established, skip for absent prerequisites or fail safely for wrong/unsafe values; do not broaden permissions or target. Preflight both credentials and sandbox identity before any write, even if a case does not use all privileges.
+
+## Subprocess and evidence
+
+Invoke the installed Python `kuper` entry point with `--instance`, explicit UTC date arguments, `--config` pointing to an isolated private temporary file, and `--report` where required. No shell, raw tokens in arguments, or inherited mutation credentials. Inside the subprocess, fail closed before CLI entry if the Requests guard cannot be installed; deny non-GET/off-origin requests before send and fail the case on any denial even if KUPer handles the exception. Keep real responses unmodified. Keep only allowlisted request fields (method, endpoint kind, project/commit/range IDs) and an inert violation flag, not URLs with arbitrary query parameters, headers or bodies. For the offline regression, the same guard may allow only the designated loopback origin. Test denial without using a live case.
+
+Validate stdout, stderr and report source for raw configured tokens before any diagnostic use; keep bytes and secrets out of pytest-visible objects, exceptions and assertion expressions. A successful smoke requires a nonempty GET trace, exit 0, explicit verified terminal summary, one newly announced valid report, matching rows and coverage, and the exact rendered [spec notice](../spec.md#functional-requirements). Use a quiet, independently checked UTC reporting window within the existing 32-day limit. Preserve [002 outcomes](../../002-html-commit-report/contracts/cli.md) and [004 evidence rules](../../004-gitlab-compatibility/contracts/gitlab-compatibility.md).
+
+## Remote actions and uncertain outcomes
+
+- Begin writes only after the user selects sandbox mode and preflight succeeds. Reserve unique source, target and carrier names; check exact absence first. Later writes require ownership, current expected state, and a fresh check that the branch is not default/protected. For MRs, verify source and target project IDs/ref names and use the exact source SHA for merge. No automatic source removal, scheduled auto-merge, force push or project setting changes.
+- Register each intent before a single outbound action. Response/exit is acknowledgment only. Confirm exact ref head or MR state via fresh GET. On timeout, disconnect or an indeterminate reply, poll narrowly by project and exact refs/marker/IID to reconcile; do not repeat the write, including on repeated internal callbacks. Abort the case if the expected result cannot be established. On restart use a new run namespace; never automatically resume the previous action. If a late write cannot be ruled out or ownership is uncertain, fail with sanitized project and run-resource references for operator follow-up.
+- In `finally`, reconcile pending actions, close each owned open MR, then remove each owned temporary ref. Confirm MR terminal state and ref absence by fresh reads. Continue after a failed cleanup step, collect safe summaries and preserve the original failure. Closed or merged MR records may remain. A process kill or unavailable service can prevent verified cleanup; neither is a pass.
+- Offline acceptance: simulated server accepts a create or merge and drops the reply. Prove one submission, reconciliation of the exact effect, and cleanup, including repeated callback and a fresh run's non-adoption. Inject unavailable reconciliation and one failing cleanup step; prove no speculative write, continued cleanup, and a visible sanitized failure.
