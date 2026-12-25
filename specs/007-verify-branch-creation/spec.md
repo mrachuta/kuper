@@ -4,7 +4,9 @@
 
 **Created**: 2026-12-25
 
-**Status**: Draft
+**Status**: Implemented / frozen
+
+**Amendment**: Amended by [`009-squash-fallback-and-branch-limit`](../009-squash-fallback-and-branch-limit/spec.md), which raises the branch-creation verified commit-count ceiling from 20 to 30 while leaving the remaining 007 requirements intact. This frozen specification records the original 20-commit ceiling.
 
 **Input**: Verify the commits introduced by a GitLab Activity branch-creation push with a null or all-zero previous commit, using its declared integer commit count and bounded ancestry evidence. Preserve existing reporting rules and disclose unverified coverage rather than guessing.
 

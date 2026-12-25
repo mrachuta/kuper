@@ -3,7 +3,7 @@
 import datetime
 import json
 import re
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
 
@@ -239,6 +239,8 @@ class FakeGitLab:
         self.projects = {}
         self.merge_requests = {}
         self.commit_mrs = {}
+        self.merge_request_details = {}
+        self.merge_request_detail_reads = []
         self.ranges = {}
         self.range_sequences = {}
         self.range_calls = []
@@ -264,6 +266,10 @@ class FakeGitLab:
     def add_commit_mr(self, pid, sha, mr):
         self.commit_mrs.setdefault((str(pid), sha), []).append(mr)
         return mr
+
+    def add_merge_request_detail(self, path, iid, value):
+        self.merge_request_details[(str(path), int(iid))] = value
+        return value
 
     def add_mr(
         self,
@@ -338,6 +344,28 @@ class FakeGitLab:
         match = re.match(r"^/api/v4/projects/(\d+)/merge_requests$", path)
         if match:
             return FakeResponse(self.merge_requests.get(match.group(1), []))
+        match = re.match(r"^/api/v4/projects/([^/]+)/merge_requests/(\d+)$", path)
+        if match:
+            raw_project, raw_iid = match.group(1), match.group(2)
+            decoded_project = unquote(raw_project)
+            if raw_project != quote(decoded_project, safe=""):
+                raise AssertionError(
+                    "Merge request detail path must be percent-encoded with "
+                    f"slashes as %2F, got {raw_project!r}"
+                )
+            iid = int(raw_iid)
+            self.merge_request_detail_reads.append(
+                {
+                    "raw_project": raw_project,
+                    "path": decoded_project,
+                    "iid": iid,
+                    "params": params,
+                }
+            )
+            key = (decoded_project, iid)
+            if key not in self.merge_request_details:
+                raise AssertionError(f"No merge request detail configured for {key}")
+            return self._resolve(self.merge_request_details[key], params)
         match = re.match(
             r"^/api/v4/projects/(\d+)/repository/commits/([^/]+)/merge_requests$",
             path,

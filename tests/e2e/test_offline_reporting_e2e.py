@@ -1705,3 +1705,310 @@ def test_creation_gap_scope_markup_renders_literally_in_html(
     assert "feature/new" in html_report
     assert "No qualifying commits found within the verified scope." not in html_report
     assert "No qualifying commits found within the verified scope." not in out
+
+
+def test_cli_and_html_preserve_verified_rows_alongside_failed_fallback_gap(
+    monkeypatch, tmp_path, capsys
+):
+    verified_tip = sha("e")
+    failed_sha = sha("1")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, verified_tip, "2026-12-22T10:00:00Z", event_id=2)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        "f" * 40,
+        [make_commit(failed_sha, message="See merge request team/repo!42")],
+    )
+    gitlab.add_range(1, A, verified_tip, [make_commit(verified_tip)])
+    gitlab.add_merge_request_detail("team/repo", 42, (404, {"message": "not found"}))
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [verified_tip]
+    assert any(
+        gap["stage"] == "commit classification"
+        and gap["scope"] == "team/repo@main event 1"
+        and gap["reason"] == "commit classification unavailable"
+        and failed_sha[:8] in gap["description"]
+        for gap in result["gaps"]
+    )
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    gap_line = (
+        "GAP [commit classification] team/repo@main event 1: "
+        "commit classification unavailable"
+    )
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert gap_line in surface
+        assert "eeeeeeee" in surface
+        assert failed_sha[:8] in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+    assert "Coverage status: incomplete" in out
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert "2026-12-22 10:00" in html_report
+
+
+def test_failed_fallback_without_verified_rows_stays_incomplete_and_redacts(
+    monkeypatch, tmp_path, capsys
+):
+    path = "team/a&b<b>"
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, path)
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        "f" * 40,
+        [make_commit(sha("1"), message=f"Subject\n\nSee merge request {path}!42")],
+    )
+    gitlab.add_merge_request_detail(
+        path, 42, DecodeErrorResponse(detail=f"parser excerpt {SECRET} <b>markup</b>")
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gaps_text = json.dumps(result["gaps"])
+    assert SECRET not in gaps_text
+    assert "parser excerpt" not in gaps_text
+    assert "<b>markup</b>" not in gaps_text
+    assert any(
+        gap["scope"] == f"{path}@main event 1"
+        and gap["reason"] == "commit classification unavailable"
+        for gap in result["gaps"]
+    )
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "Coverage status" in surface and "incomplete" in surface
+        assert SECRET not in surface
+        assert "parser excerpt" not in surface
+        assert "<b>markup</b>" not in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+    assert f"{path}@main event 1" in out
+    escaped_scope = "team/a&amp;b&lt;b&gt;@main event 1"
+    assert escaped_scope in html_report
+    assert f"{path}@main event 1" not in html_report
+
+
+@pytest.mark.parametrize(
+    "mutation,marker",
+    [
+        ("missing", None),
+        ("null", None),
+        ("number", "77731"),
+        ("list", "secret-message-value-913"),
+    ],
+)
+def test_cli_and_html_fail_closed_on_invalid_message_and_preserve_rows(
+    monkeypatch, tmp_path, capsys, mutation, marker
+):
+    failed_sha = sha("1")
+    verified_tip = sha("e")
+    invalid_entry = make_commit(failed_sha, message="See merge request team/repo!42")
+    if mutation == "missing":
+        del invalid_entry["message"]
+    elif mutation == "null":
+        invalid_entry["message"] = None
+    elif mutation == "number":
+        invalid_entry["message"] = 77731
+    else:
+        invalid_entry["message"] = ["secret-message-value-913"]
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, verified_tip, "2026-12-22T10:00:00Z", event_id=2)
+    )
+    gitlab.add_range(1, A, "f" * 40, [invalid_entry])
+    gitlab.add_range(1, A, verified_tip, [make_commit(verified_tip)])
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [verified_tip]
+    assert any(
+        gap["stage"] == "commit classification"
+        and gap["reason"] == "malformed classification response"
+        and gap["scope"] == "team/repo@main event 1"
+        and "message" in gap["description"]
+        for gap in result["gaps"]
+    )
+    assert gitlab.merge_request_detail_reads == []
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    gap_line = (
+        "GAP [commit classification] team/repo@main event 1: "
+        "malformed classification response"
+    )
+    for surface in (out, html_report):
+        assert gap_line in surface
+        assert "eeeeeeee" in surface
+        assert "message" in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+        if marker:
+            assert marker not in surface
+    assert "Coverage status: incomplete" in out
+    assert "Coverage status:</strong> incomplete" in html_report
+
+
+def test_cli_and_html_excluded_referenced_project_never_creates_rows(
+    monkeypatch, tmp_path, capsys
+):
+    excluded_reference_sha = sha("1")
+    verified_tip = sha("e")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, verified_tip, "2026-12-22T10:00:00Z", event_id=2)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        "f" * 40,
+        [
+            make_commit(
+                excluded_reference_sha,
+                message="See merge request excluded/other!42",
+            )
+        ],
+    )
+    gitlab.add_range(
+        1, A, verified_tip, [make_commit(verified_tip, message="ordinary commit")]
+    )
+    gitlab.add_merge_request_detail(
+        "excluded/other",
+        42,
+        {
+            "merge_commit_sha": None,
+            "squash_commit_sha": excluded_reference_sha,
+        },
+    )
+    result = run_collect(gitlab, excludes=["excluded"])
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [verified_tip]
+    assert all(row["repo_name"] == "team/repo" for row in result["commits"])
+    assert len(gitlab.merge_request_detail_reads) == 1
+    assert gitlab.merge_request_detail_reads[0]["raw_project"] == "excluded%2Fother"
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "eeeeeeee" in surface
+        assert excluded_reference_sha[:8] not in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+    assert "excluded/other" not in out
+    assert "excluded/other" not in html_report
+    assert "Coverage status: complete" in out
+    assert "Coverage status:</strong> complete" in html_report
+
+
+def test_cli_and_html_excluded_referenced_project_redirect_fails_closed(
+    monkeypatch, tmp_path, capsys
+):
+    excluded_reference_sha = sha("1")
+    verified_tip = sha("e")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, verified_tip, "2026-12-22T10:00:00Z", event_id=2)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        "f" * 40,
+        [
+            make_commit(
+                excluded_reference_sha,
+                message="See merge request excluded/other!42",
+            )
+        ],
+    )
+    gitlab.add_range(
+        1, A, verified_tip, [make_commit(verified_tip, message="ordinary commit")]
+    )
+    gitlab.add_merge_request_detail(
+        "excluded/other",
+        42,
+        FakeResponse(
+            {"message": "moved"},
+            status_code=302,
+            headers={"Location": "https://evil.example/leak"},
+        ),
+    )
+    result = run_collect(gitlab, excludes=["excluded"])
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [verified_tip]
+    assert any(
+        gap["stage"] == "commit classification"
+        and gap["reason"] == "commit classification unavailable"
+        and gap["scope"] == "team/repo@main event 1"
+        and "redirect" in gap["description"].lower()
+        for gap in result["gaps"]
+    )
+    assert all(
+        call["url"].startswith("https://gitlab.example/") for call in gitlab.calls
+    )
+    assert all(call["allow_redirects"] is False for call in gitlab.calls)
+    assert not any("evil.example" in call["url"] for call in gitlab.calls)
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    gap_line = (
+        "GAP [commit classification] team/repo@main event 1: "
+        "commit classification unavailable"
+    )
+    for surface in (out, html_report):
+        assert gap_line in surface
+        assert "eeeeeeee" in surface
+        assert "evil.example" not in surface
+        assert f"/-/commit/{excluded_reference_sha}" not in surface
+        assert excluded_reference_sha not in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+    assert "Coverage status: incomplete" in out
+    assert "Coverage status:</strong> incomplete" in html_report

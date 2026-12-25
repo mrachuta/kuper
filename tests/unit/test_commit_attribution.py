@@ -910,3 +910,638 @@ def test_oversized_mr_page_position_is_unavailable_not_empty_classification():
     assert not any(
         gap["reason"] == "malformed classification response" for gap in result["gaps"]
     )
+
+
+def _fallback_fixture(messages, path="team/repo"):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, path)
+    shas = [sha(char) for char in "123456"[: len(messages)]]
+    entries = [
+        make_commit(commit_sha, message=message)
+        for commit_sha, message in zip(shas, messages)
+    ]
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, "f" * 40, entries)
+    return gitlab, shas
+
+
+def test_message_reference_squash_match_excludes_generated_commit():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture([f"Fix issue\n\nSee merge request team/repo!42\n"])
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        42,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+    assert gitlab.merge_request_detail_reads == [
+        {
+            "raw_project": "team%2Frepo",
+            "path": "team/repo",
+            "iid": 42,
+            "params": None,
+        }
+    ]
+
+
+def test_message_reference_case_insensitive_merge_match_excludes_generated_commit():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(["See merge request team/repo!7"])
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        7,
+        {"merge_commit_sha": commit_sha.upper(), "squash_commit_sha": None},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+
+
+@pytest.mark.parametrize(
+    "merge_sha,squash_sha",
+    [
+        (None, "9" * 40),
+        ("8" * 40, None),
+        ("8" * 40, "9" * 40),
+    ],
+)
+def test_valid_lookup_non_match_keeps_commit_normal(merge_sha, squash_sha):
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(["See merge request team/repo!42"])
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        42,
+        {"merge_commit_sha": merge_sha, "squash_commit_sha": squash_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [commit_sha]
+    assert len(gitlab.merge_request_detail_reads) == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "See merge request !42",
+        "See merge request team repo!42",
+        "See merge request team/repo 42",
+        "See merge request team/repo!0",
+        "See merge request team/repo!abc",
+        "See merge request team/repo!",
+        "see merge request team/repo!42",
+        "See merge request !",
+        "See merge request template for details",
+    ],
+)
+def test_message_without_matching_reference_makes_no_detail_read(message):
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture([message])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [commit_sha]
+    assert gitlab.merge_request_detail_reads == []
+
+
+def test_nested_namespace_reference_requests_encoded_path_without_extra_lookup():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(
+        ["Subject\n\nSee merge request group/sub/project!42\n"]
+    )
+    gitlab.add_merge_request_detail(
+        "group/sub/project",
+        42,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert gitlab.merge_request_detail_reads == [
+        {
+            "raw_project": "group%2Fsub%2Fproject",
+            "path": "group/sub/project",
+            "iid": 42,
+            "params": None,
+        }
+    ]
+    assert (
+        gitlab.paths().count("/api/v4/projects/group%2Fsub%2Fproject/merge_requests/42")
+        == 1
+    )
+    assert not any(
+        path.startswith("/api/v4/projects/group") and "/merge_requests/42" not in path
+        for path in gitlab.paths()
+    )
+
+
+def test_repeated_reference_across_commits_reuses_cached_detail_lookup():
+    gitlab, shas = _fallback_fixture(
+        [
+            "See merge request team/repo!0042",
+            "Other subject\n\nSee merge request team/repo!42\n",
+        ]
+    )
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        42,
+        {"merge_commit_sha": None, "squash_commit_sha": shas[0]},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [shas[1]]
+    assert len(gitlab.merge_request_detail_reads) == 1
+
+
+def test_matching_reference_deduplicated_with_leading_zero_in_one_message():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(
+        ["See merge request team/repo!0042 and See merge request team/repo!42"]
+    )
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        42,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert [read["iid"] for read in gitlab.merge_request_detail_reads] == [42]
+
+
+def test_multiple_distinct_references_verify_each_and_exclude_on_any_match():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(
+        ["See merge request team/repo!1 and See merge request team/other!2"]
+    )
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        1,
+        {"merge_commit_sha": None, "squash_commit_sha": "9" * 40},
+    )
+    gitlab.add_merge_request_detail(
+        "team/other",
+        2,
+        {"merge_commit_sha": commit_sha, "squash_commit_sha": None},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert [
+        (read["path"], read["iid"]) for read in gitlab.merge_request_detail_reads
+    ] == [
+        ("team/repo", 1),
+        ("team/other", 2),
+    ]
+
+
+def test_non_matching_author_with_matching_committer_email_skips_fallback():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    commit_sha = sha("1")
+    entry = make_commit(
+        commit_sha,
+        email="colleague@example.com",
+        message="See merge request team/repo!42",
+    )
+    entry["committer_email"] = "dev@example.com"
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, "f" * 40, [entry])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert gitlab.merge_request_detail_reads == []
+
+
+def test_multi_parent_commit_with_matching_reference_skips_fallback():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    commit_sha = sha("1")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(
+        1,
+        A,
+        "f" * 40,
+        [
+            make_commit(
+                commit_sha,
+                message="See merge request team/repo!42",
+                parent_ids=[sha("a"), sha("b")],
+            )
+        ],
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+    assert gitlab.merge_request_detail_reads == []
+
+
+def test_non_empty_commit_scoped_list_with_reference_skips_fallback():
+    gitlab, shas = _fallback_fixture(["See merge request team/repo!42"])
+    gitlab.commit_mrs[("1", shas[0])] = [_classification_mr()]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert [row["sha"] for row in result["commits"]] == [shas[0]]
+    assert gitlab.merge_request_detail_reads == []
+
+
+def test_failed_commit_scoped_list_with_reference_skips_fallback():
+    gitlab, shas = _fallback_fixture(["See merge request team/repo!42"])
+    gitlab.commit_mrs[("1", shas[0])] = (404, {"message": "not found"})
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["reason"] == "commit classification unavailable" for gap in result["gaps"]
+    )
+    assert gitlab.merge_request_detail_reads == []
+
+
+def test_malformed_commit_scoped_list_with_reference_skips_fallback():
+    gitlab, shas = _fallback_fixture(["See merge request team/repo!42"])
+    gitlab.commit_mrs[("1", shas[0])] = [{"iid": 1}]
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["reason"] == "malformed classification response" for gap in result["gaps"]
+    )
+    assert gitlab.merge_request_detail_reads == []
+
+
+@pytest.mark.parametrize(
+    "response,reason",
+    [
+        ((404, {"message": "not found"}), "commit classification unavailable"),
+        (DecodeErrorResponse(), "commit classification unavailable"),
+        (NullJsonResponse(), "commit classification unavailable"),
+        (FakeResponse("not an object"), "commit classification unavailable"),
+        ({"merge_commit_sha": None}, "malformed classification response"),
+        ({"squash_commit_sha": None}, "malformed classification response"),
+    ],
+)
+def test_failed_or_malformed_detail_lookup_fails_closed(response, reason):
+    gitlab, shas = _fallback_fixture(["See merge request team/repo!42"])
+    gitlab.add_merge_request_detail("team/repo", 42, response)
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["stage"] == "commit classification" and gap["reason"] == reason
+    )
+    assert gap["scope"] == "team/repo@main event 1"
+    assert shas[0][:8] in gap["description"]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("merge_commit_sha", ""),
+        ("squash_commit_sha", "abc123"),
+        ("merge_commit_sha", "g" * 40),
+        ("squash_commit_sha", {"bad": True}),
+        ("merge_commit_sha", True),
+        ("squash_commit_sha", 123),
+        ("merge_commit_sha", ["a"]),
+        ("squash_commit_sha", "1" * 39),
+        ("merge_commit_sha", "secret-field-value-913"),
+    ],
+)
+def test_malformed_detail_required_fields_fail_closed_without_echo(field, value):
+    gitlab, shas = _fallback_fixture(["See merge request team/repo!42"])
+    response = {"merge_commit_sha": None, "squash_commit_sha": None}
+    response[field] = value
+    gitlab.add_merge_request_detail("team/repo", 42, response)
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["reason"] == "malformed classification response"
+    )
+    assert gap["stage"] == "commit classification"
+    assert field in gap["description"]
+    if isinstance(value, str) and value:
+        assert value not in gap["description"]
+    assert "secret-field-value-913" not in gap["description"]
+
+
+def test_cached_failed_detail_lookup_reused_for_second_commit_without_request():
+    gitlab, shas = _fallback_fixture(
+        [
+            "See merge request team/repo!42",
+            "Second\n\nSee merge request team/repo!42",
+        ]
+    )
+    gitlab.add_merge_request_detail("team/repo", 42, (404, {"message": "gone"}))
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gaps = [
+        gap
+        for gap in result["gaps"]
+        if gap["stage"] == "commit classification"
+        and gap["reason"] == "commit classification unavailable"
+    ]
+    assert len(gaps) == 1
+    assert gaps[0]["scope"] == "team/repo@main event 1"
+    assert shas[0][:8] in gaps[0]["description"]
+    assert len(gitlab.merge_request_detail_reads) == 1
+
+
+def test_matching_reference_stops_before_later_matching_reference():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(
+        ["See merge request team/repo!1 and See merge request team/other!2"]
+    )
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        1,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+    gitlab.add_merge_request_detail(
+        "team/other",
+        2,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+    assert [
+        (read["path"], read["iid"]) for read in gitlab.merge_request_detail_reads
+    ] == [("team/repo", 1)]
+
+
+def test_multiple_references_short_circuit_after_first_failure():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(
+        ["See merge request team/other!2 and See merge request team/repo!1"]
+    )
+    gitlab.add_merge_request_detail("team/other", 2, (404, {"message": "not found"}))
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        1,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert [
+        (read["path"], read["iid"]) for read in gitlab.merge_request_detail_reads
+    ] == [("team/other", 2)]
+
+
+def test_terminal_throttle_during_detail_lookup_stops_reads_and_preserves_gap():
+    gitlab, _ = _fallback_fixture(["See merge request team/repo!42"])
+    gitlab.add_merge_request_detail("team/repo", 42, (429, {"message": "slow"}))
+    gitlab.add_project(2, "team/other")
+    gitlab.events.append(
+        make_push_event(2, "main", A, "e" * 40, "2026-12-22T10:00:00Z", event_id=2)
+    )
+    gitlab.add_range(2, A, "e" * 40, [make_commit(sha("e"))])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    reasons = {gap["reason"] for gap in result["gaps"]}
+    assert "commit classification unavailable" in reasons
+    assert "terminal throttling stop" in reasons
+    assert len(gitlab.merge_request_detail_reads) == 1
+    assert gitlab.paths()[-1].endswith("/api/v4/projects/team%2Frepo/merge_requests/42")
+
+
+def _single_commit_entry_fixture(entry_sha, entry):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, "f" * 40, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, "f" * 40, [entry])
+    return gitlab, entry_sha
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "null", "number", "boolean", "list", "dict"],
+)
+def test_invalid_message_on_fallback_eligible_commit_fails_closed(mutation):
+    commit_sha = sha("1")
+    entry = make_commit(commit_sha, message="placeholder")
+    if mutation == "missing":
+        del entry["message"]
+    elif mutation == "null":
+        entry["message"] = None
+    elif mutation == "number":
+        entry["message"] = 77731
+    elif mutation == "boolean":
+        entry["message"] = True
+    elif mutation == "list":
+        entry["message"] = ["secret-message-value-913"]
+    else:
+        entry["message"] = {"secret-message-value-913": True}
+    gitlab, _ = _single_commit_entry_fixture(commit_sha, entry)
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["stage"] == "commit classification"
+        and gap["reason"] == "malformed classification response"
+    )
+    assert "message" in gap["description"]
+    assert "secret-message-value-913" not in gap["description"]
+    assert "77731" not in gap["description"]
+    assert gitlab.merge_request_detail_reads == []
+
+
+def test_first_matching_reference_stops_before_later_references():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(
+        ["See merge request team/repo!1 and See merge request team/other!2"]
+    )
+    gitlab.add_merge_request_detail(
+        "team/repo", 1, {"merge_commit_sha": commit_sha, "squash_commit_sha": None}
+    )
+    gitlab.add_merge_request_detail("team/other", 2, (404, {"message": "gone"}))
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+    assert [
+        (read["path"], read["iid"]) for read in gitlab.merge_request_detail_reads
+    ] == [("team/repo", 1)]
+
+
+def test_bounded_reference_verification_checks_first_five_in_order():
+    commit_sha = sha("1")
+    references = [(f"team/r{index}", index + 1) for index in range(6)]
+    message = " and ".join(
+        f"See merge request {path}!{iid}" for path, iid in references
+    )
+    gitlab, _ = _fallback_fixture([message])
+    for path, iid in references[:5]:
+        gitlab.add_merge_request_detail(
+            path,
+            iid,
+            {"merge_commit_sha": None, "squash_commit_sha": "9" * 40},
+        )
+    gitlab.add_merge_request_detail(
+        references[-1][0],
+        references[-1][1],
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [commit_sha]
+    assert [
+        (read["path"], read["iid"]) for read in gitlab.merge_request_detail_reads
+    ] == references[:5]
+
+
+def test_ordered_references_verify_until_match_then_stop():
+    commit_sha = sha("1")
+    message = (
+        "See merge request team/one!1 and See merge request team/two!2 "
+        "and See merge request team/three!3"
+    )
+    gitlab, _ = _fallback_fixture([message])
+    gitlab.add_merge_request_detail(
+        "team/one", 1, {"merge_commit_sha": None, "squash_commit_sha": "9" * 40}
+    )
+    gitlab.add_merge_request_detail(
+        "team/two",
+        2,
+        {"merge_commit_sha": commit_sha, "squash_commit_sha": None},
+    )
+    gitlab.add_merge_request_detail("team/three", 3, (404, {"message": "gone"}))
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+    assert [
+        (read["path"], read["iid"]) for read in gitlab.merge_request_detail_reads
+    ] == [("team/one", 1), ("team/two", 2)]
+
+
+def test_excluded_referenced_project_detail_read_is_exclusion_evidence_only():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(["See merge request excluded/other!42"])
+    gitlab.add_merge_request_detail(
+        "excluded/other",
+        42,
+        {"merge_commit_sha": None, "squash_commit_sha": commit_sha},
+    )
+
+    result = run_collect(gitlab, excludes=["excluded"])
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert result["commits"] == []
+    assert all(row["repo_name"] != "excluded/other" for row in result["commits"])
+    assert gitlab.merge_request_detail_reads == [
+        {
+            "raw_project": "excluded%2Fother",
+            "path": "excluded/other",
+            "iid": 42,
+            "params": None,
+        }
+    ]
+    excluded_paths = [path for path in gitlab.paths() if "excluded" in path]
+    assert excluded_paths == ["/api/v4/projects/excluded%2Fother/merge_requests/42"]
+    assert all(call["allow_redirects"] is False for call in gitlab.calls)
+
+
+def test_excluded_referenced_project_cross_origin_redirect_is_refused():
+    commit_sha = sha("1")
+    gitlab, _ = _fallback_fixture(["See merge request excluded/other!42"])
+    gitlab.add_merge_request_detail(
+        "excluded/other",
+        42,
+        FakeResponse(
+            {"message": "moved"},
+            status_code=302,
+            headers={"Location": "https://evil.example/leak"},
+        ),
+    )
+
+    result = run_collect(gitlab, excludes=["excluded"])
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gap = next(
+        gap
+        for gap in result["gaps"]
+        if gap["stage"] == "commit classification"
+        and gap["reason"] == "commit classification unavailable"
+    )
+    assert commit_sha[:8] in gap["description"]
+    assert "redirect" in gap["description"].lower()
+    assert len(gitlab.merge_request_detail_reads) == 1
+    assert all(
+        call["url"].startswith("https://gitlab.example/") for call in gitlab.calls
+    )
+    assert all(call["allow_redirects"] is False for call in gitlab.calls)
+    assert not any("evil.example" in call["url"] for call in gitlab.calls)

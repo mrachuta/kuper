@@ -813,6 +813,29 @@ def normalize_positive_id(value):
     return None
 
 
+MERGE_REQUEST_REFERENCE_PATTERN = re.compile(r"See merge request ([^\s!]+)!([0-9]+)")
+MAX_MERGE_REQUEST_REFERENCES = 5
+
+
+def parse_merge_request_references(message):
+    """Return distinct default GitLab merge-request references in a message."""
+    if not isinstance(message, str):
+        return []
+    references = []
+    seen = set()
+    for match in MERGE_REQUEST_REFERENCE_PATTERN.finditer(message):
+        path = match.group(1)
+        iid = normalize_positive_id(match.group(2))
+        if not path or iid is None:
+            continue
+        key = (path, iid)
+        if key in seen:
+            continue
+        seen.add(key)
+        references.append(key)
+    return references
+
+
 def _is_valid_git_branch_name(name):
     if (
         not name
@@ -1323,6 +1346,7 @@ class KuperService:
         range_support = RANGE_CAPABILITY_UNCHECKED
         range_cache = {}
         classification_cache = {}
+        merge_request_detail_cache = {}
 
         def ensure_range_support(pid, sample_sha):
             nonlocal range_support
@@ -1472,13 +1496,82 @@ class KuperService:
             classification = {
                 "status": "ok",
                 "generated": generated,
+                "empty": len(data) == 0,
                 "source_branches": source_branches,
                 "target_branches": target_branches,
             }
             classification_cache[key] = classification
             return classification
 
+        def read_merge_request_detail(path, iid):
+            key = (path, iid)
+            if key in merge_request_detail_cache:
+                return merge_request_detail_cache[key]
+            context = f"merge request {iid} detail for {path}"
+            try:
+                data = transport.get_json(
+                    f"/api/v4/projects/"
+                    f"{urllib.parse.quote(path, safe='')}/merge_requests/{iid}",
+                    context=context,
+                )
+            except GitLabTransportError as error:
+                detail_result = {
+                    "status": "unavailable",
+                    "reason": "commit classification unavailable",
+                    "detail": str(error),
+                }
+                merge_request_detail_cache[key] = detail_result
+                return detail_result
+            field_problems = []
+            for field in ("merge_commit_sha", "squash_commit_sha"):
+                if field not in data:
+                    field_problems.append(f"missing {field}")
+                    continue
+                value = data[field]
+                if value is None:
+                    continue
+                if not is_full_commit_id(value):
+                    field_problems.append(f"malformed {field}")
+            if field_problems:
+                detail_result = {
+                    "status": "unavailable",
+                    "reason": "malformed classification response",
+                    "detail": (
+                        "had missing or malformed merge/squash fields "
+                        f"({'; '.join(field_problems)}); generated result "
+                        "status cannot be established."
+                    ),
+                }
+                merge_request_detail_cache[key] = detail_result
+                return detail_result
+            detail_result = {
+                "status": "ok",
+                "merge_commit_sha": data["merge_commit_sha"],
+                "squash_commit_sha": data["squash_commit_sha"],
+            }
+            merge_request_detail_cache[key] = detail_result
+            return detail_result
+
         occurrences = []
+
+        def report_classification_gap(sha, event_label, classification):
+            if classification["reason"] == "commit classification unavailable":
+                description = (
+                    f"Could not verify whether commit {sha[:8]} in "
+                    f"{event_label} is a generated merge or squash "
+                    f"result: {classification['detail']}"
+                )
+            else:
+                description = (
+                    f"Merge request classification for commit {sha[:8]} "
+                    f"in {event_label} {classification['detail']}"
+                )
+            add_gap(
+                "commit classification",
+                event_label,
+                classification["reason"],
+                description,
+            )
 
         def record_valid_entries(pid, event_label, branch, push, valid_entries):
             """Apply existing author, classification and occurrence rules."""
@@ -1491,23 +1584,7 @@ class KuperService:
                     continue
                 classification = classify_commit(pid, sha)
                 if classification["status"] != "ok":
-                    if classification["reason"] == "commit classification unavailable":
-                        description = (
-                            f"Could not verify whether commit {sha[:8]} in "
-                            f"{event_label} is a generated merge or squash "
-                            f"result: {classification['detail']}"
-                        )
-                    else:
-                        description = (
-                            f"Merge request classification for commit {sha[:8]} "
-                            f"in {event_label} {classification['detail']}"
-                        )
-                    add_gap(
-                        "commit classification",
-                        event_label,
-                        classification["reason"],
-                        description,
-                    )
+                    report_classification_gap(sha, event_label, classification)
                     if transport.terminal_error is not None:
                         break
                     continue
@@ -1515,6 +1592,50 @@ class KuperService:
                     continue
                 if is_merge_commit:
                     continue
+                if classification["empty"]:
+                    message = entry.get("message")
+                    if not isinstance(message, str):
+                        report_classification_gap(
+                            sha,
+                            event_label,
+                            {
+                                "status": "unavailable",
+                                "reason": "malformed classification response",
+                                "detail": (
+                                    "had a missing or non-string commit message "
+                                    "field (message); generated result status "
+                                    "cannot be established without the full "
+                                    "commit message."
+                                ),
+                            },
+                        )
+                        if transport.terminal_error is not None:
+                            break
+                        continue
+                    references = parse_merge_request_references(message)
+                    matched = False
+                    failed = None
+                    for reference_path, iid in references[
+                        :MAX_MERGE_REQUEST_REFERENCES
+                    ]:
+                        detail = read_merge_request_detail(reference_path, iid)
+                        if detail["status"] != "ok":
+                            failed = detail
+                            break
+                        for field in ("merge_commit_sha", "squash_commit_sha"):
+                            value = detail[field]
+                            if isinstance(value, str) and value.lower() == sha.lower():
+                                matched = True
+                                break
+                        if matched:
+                            break
+                    if failed is not None:
+                        report_classification_gap(sha, event_label, failed)
+                        if transport.terminal_error is not None:
+                            break
+                        continue
+                    if matched:
+                        continue
                 occurrence_source = "ordinary"
                 if branch in classification["target_branches"]:
                     occurrence_source = "target"
@@ -1650,7 +1771,7 @@ class KuperService:
                 if (
                     isinstance(commit_count, int)
                     and not isinstance(commit_count, bool)
-                    and 1 <= commit_count <= 20
+                    and 1 <= commit_count <= 30
                 ):
                     staged = []
                     requested = after
@@ -1730,7 +1851,7 @@ class KuperService:
                     "unverified branch creation",
                     "The branch-creation push declares a commit count that is "
                     "missing, malformed or outside the supported range of 0 or "
-                    "1-20 commits, so the commits added by this push cannot be "
+                    "1-30 commits, so the commits added by this push cannot be "
                     "verified.",
                 )
                 continue

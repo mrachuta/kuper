@@ -1816,6 +1816,14 @@ def test_live_e2e_squash_merge_uses_commit_scoped_lookup(sandbox_run, tmp_path):
                 "collector did not request commit-scoped MR classification for "
                 "the generated squash SHA"
             )
+        if any(
+            record.endpoint_kind == "merge_request_by_path"
+            for record in guarded.requests
+        ):
+            raise h.LiveCheckError(
+                "fallback detail lookup must not run when the commit-scoped "
+                "merge-request list is non-empty"
+            )
         original_commits = _all_commits_in_range(run, base_tip, source_tip)
         if first_original not in original_commits or not original_commits:
             raise h.LiveCheckError(
@@ -2222,4 +2230,198 @@ def test_live_e2e_sandbox_subprocess_output_hygiene(sandbox_run, tmp_path):
         if known_tip[:8] not in report_html or known_tip not in report_html:
             raise h.LiveCheckError(
                 "report does not contain the known qualifying commit"
+            )
+
+
+@pytest.mark.live_e2e
+def test_live_e2e_branch_creation_span_and_reference_fallback(sandbox_run, tmp_path):
+    run = sandbox_run
+    pid = run.auth.project_id
+    case_name = "branch-creation-span"
+    repo = tmp_path / "repo-branch-creation-span"
+    _init_repo(run, repo, SETUP_ALIAS, run.auth.setup_email)
+    author_date = (
+        run.started_at.date() - datetime.timedelta(days=10)
+    ).isoformat() + "T12:00:00+00:00"
+    committer_date = run.started_at.replace(microsecond=0).isoformat()
+    span_length = 25
+
+    with h.SandboxCase(
+        case_name,
+        run_id=run.run_id,
+        project_id=pid,
+        backend=run.backend,
+        protected_refs=("refs/heads/main", "refs/heads/master"),
+    ) as case:
+        target_branch = case.branch_name("target")
+        source_branch = case.branch_name("source")
+        span_branch = case.branch_name("span")
+        base_tip = _commit_files(
+            repo,
+            run,
+            SETUP_ALIAS,
+            files={"span/base.txt": "base\n"},
+            message=f"[{run.run_id}] branch span base",
+            author_email=run.auth.setup_email,
+            committer_date=committer_date,
+        )
+        h.run_git_ssh(repo, run.run_id, SETUP_ALIAS, ["checkout", "-b", target_branch])
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            target_branch,
+            marker=case.marker("target"),
+        )
+        h.run_git_ssh(
+            repo, run.run_id, SETUP_ALIAS, ["checkout", "-b", source_branch, base_tip]
+        )
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            source_branch,
+            marker=case.marker("source"),
+        )
+        mr = _create_owned_mr(
+            run,
+            case,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            marker=case.marker("reference-mr"),
+            title_suffix="branch creation reference MR",
+        )
+        mr_iid = mr.get("iid")
+        if not isinstance(mr_iid, int) or isinstance(mr_iid, bool) or mr_iid <= 0:
+            raise h.LiveCheckError("run-owned merge request iid is unavailable")
+        project = run.primary_api.get_project_by_id(pid)
+        project_path = (
+            project.get("path_with_namespace") if isinstance(project, dict) else None
+        )
+        if not isinstance(project_path, str) or not project_path:
+            raise h.LiveCheckError("sandbox project path is unavailable")
+        if project_path != run.auth.sandbox_path:
+            raise h.LiveCheckError("sandbox project path does not match authorization")
+
+        h.run_git_ssh(
+            repo, run.run_id, SETUP_ALIAS, ["checkout", "-b", span_branch, base_tip]
+        )
+        commit_ids: list[str] = []
+        for index in range(span_length):
+            message = f"[{run.run_id}] span commit {index}"
+            if index == 0:
+                message += f"\n\nSee merge request {project_path}!{mr_iid}"
+            commit_ids.append(
+                _commit_files(
+                    repo,
+                    run,
+                    SETUP_ALIAS,
+                    files={f"span/commit-{index}.txt": f"{index}\n"},
+                    message=message,
+                    author_email=run.auth.primary_email,
+                    author_date=author_date,
+                    committer_date=committer_date,
+                )
+            )
+        span_tip = commit_ids[-1]
+        created_tip = _create_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            span_branch,
+            marker=case.marker("span"),
+        )
+        if created_tip != span_tip:
+            raise h.LiveCheckError("span push tip did not match HEAD")
+
+        def _matches_span_event(event: dict) -> bool:
+            if event.get("project_id") != pid:
+                return False
+            if _event_branch(event) != span_branch:
+                return False
+            push = event.get("push_data")
+            if not isinstance(push, dict):
+                return False
+            if _is_deletion_marker(push, event):
+                return False
+            return push.get("commit_to") == span_tip
+
+        matches = h.poll_bounded(
+            lambda: [
+                event for event in _fetch_events(run) if _matches_span_event(event)
+            ],
+            bool,
+            timeout_s=90.0,
+            poll_interval_s=2.0,
+            message="expected branch-creation push event did not appear in Activity",
+        )
+        matches.sort(key=h.event_utc_timestamp)
+        creation_event = matches[0]
+        push = creation_event["push_data"]
+        action = str(push.get("action") or "").strip().lower()
+        if action != "created":
+            raise h.LiveCheckError(
+                "branch-creation push event was not reported as created"
+            )
+        commit_from = push.get("commit_from")
+        if commit_from not in (None, "") and not _is_zero_sha(commit_from):
+            raise h.LiveCheckError(
+                "branch-creation push event carried an unexpected previous commit"
+            )
+        declared_count = push.get("commit_count")
+        if (
+            isinstance(declared_count, bool)
+            or not isinstance(declared_count, int)
+            or declared_count != span_length
+        ):
+            raise h.LiveCheckError(
+                "branch-creation push event did not declare the pushed span count"
+            )
+
+        window = h.window_from_observed_timestamps(
+            [creation_event["created_at"]], now=run.started_at
+        ).validate(now=run.started_at)
+        guarded = _invoke_kuper(
+            token=run.auth.primary_token,
+            window=window,
+            run_dir=tmp_path / "branch-creation-span-run",
+            report=False,
+        )
+        tokens = [run.auth.primary_token, run.auth.setup_token]
+        summary = _checked_summary(guarded, tokens)
+        h.assert_verified_complete(summary)
+        if guarded.returncode != 0:
+            raise h.LiveCheckError("verified branch-creation span report must exit 0")
+        if not any(record.endpoint_kind == "events" for record in guarded.requests):
+            raise h.LiveCheckError("Activity was never requested by the collector")
+        independent = _all_commits_in_range(run, base_tip, span_tip)
+        if len(independent) != span_length or set(independent) != set(commit_ids):
+            raise h.LiveCheckError(
+                "independent evidence does not match the created span commits"
+            )
+        expected_minute = h.event_utc_timestamp(creation_event).strftime(
+            "%Y-%m-%d %H:%M"
+        )
+        for commit_id in commit_ids:
+            rows = _rows_for_sha(summary.rows, commit_id)
+            if len(rows) != 1:
+                raise h.LiveCheckError(
+                    "each created span commit must appear exactly once"
+                )
+            if rows[0].date != expected_minute:
+                raise h.LiveCheckError(
+                    "span commit date must match the observed creation push minute"
+                )
+        detail_reads = [
+            record
+            for record in guarded.requests
+            if record.endpoint_kind == "merge_request_by_path"
+        ]
+        if len(detail_reads) != 1:
+            raise h.LiveCheckError(
+                "expected exactly one cached detail read for the single referenced "
+                "merge request and none for non-referenced commits"
             )

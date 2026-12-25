@@ -1980,7 +1980,7 @@ def test_creation_span_keeps_distinct_full_ids_sharing_short_id_separate():
         ({"commit_count": False}, None),
         ({"commit_count": "3"}, ZERO),
         ({"commit_count": 1.0}, None),
-        ({"commit_count": 21}, ZERO),
+        ({"commit_count": 31}, ZERO),
     ],
 )
 def test_creation_with_unsupported_count_is_scoped_gap_without_reads(
@@ -2021,8 +2021,9 @@ def test_creation_with_unsupported_count_is_scoped_gap_without_reads(
     assert not any(path.endswith("/merge_requests") for path in gitlab.paths())
 
 
-def test_creation_count_cap_is_inclusive_twenty_and_rejects_twenty_one():
-    ids, objects = linear_commit_chain(21)
+@pytest.mark.parametrize("count", [20, 21, 30])
+def test_creation_count_cap_accepts_exact_declared_span_through_thirty(count):
+    ids, objects = linear_commit_chain(31)
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     for commit_id, obj in objects.items():
@@ -2030,26 +2031,34 @@ def test_creation_count_cap_is_inclusive_twenty_and_rejects_twenty_one():
     gitlab.events.append(
         make_push_event(
             1,
-            "feature/twenty",
+            f"feature/{count}",
             None,
             ids[0],
             "2026-12-22T09:00:00Z",
             action="created",
             event_id=5,
-            commit_count=20,
+            commit_count=count,
         )
     )
 
-    accepted = run_collect(gitlab)
+    result = run_collect(gitlab)
 
-    assert accepted["status"] == "complete"
-    assert accepted["gaps"] == []
-    assert [row["sha"] for row in accepted["commits"]] == ids[:20]
-    assert len(gitlab.commit_reads) == 20
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == ids[:count]
+    assert all(row["date"] == "2026-12-22 09:00" for row in result["commits"])
+    assert gitlab.commit_reads == [
+        {"pid": "1", "sha": commit_id, "params": {"stats": "false"}}
+        for commit_id in ids[:count]
+    ]
+    assert ids[count] not in [read["sha"] for read in gitlab.commit_reads]
 
-    over = FakeGitLab()
-    over.add_project(1, "team/repo")
-    over.events.append(
+
+def test_creation_count_thirty_one_is_rejected_without_reads():
+    ids, _ = linear_commit_chain(31)
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
         make_push_event(
             1,
             "feature/too-many",
@@ -2058,19 +2067,56 @@ def test_creation_count_cap_is_inclusive_twenty_and_rejects_twenty_one():
             "2026-12-22T09:00:00Z",
             action="created",
             event_id=6,
-            commit_count=21,
+            commit_count=31,
         )
     )
-    rejected = run_collect(over)
 
-    assert rejected["status"] == "incomplete"
-    assert rejected["commits"] == []
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
     assert any(
         gap["reason"] == "unverified branch creation"
         and gap["scope"] == "team/repo@feature/too-many event 6"
-        for gap in rejected["gaps"]
+        for gap in result["gaps"]
     )
-    assert over.commit_reads == []
+    assert gitlab.commit_reads == []
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+    assert not any(path.endswith("/merge_requests") for path in gitlab.paths())
+
+
+def test_creation_multi_parent_at_thirtieth_position_invalidates_whole_creation():
+    ids, objects = linear_commit_chain(32)
+    objects[ids[29]]["parent_ids"] = [ids[30], sha("a")]
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/thirty",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=30,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["reason"] == "unverified branch creation"
+        and gap["scope"] == "team/repo@feature/thirty event 5"
+        for gap in result["gaps"]
+    )
+    assert len(gitlab.commit_reads) == 30
+    assert ids[30] not in [read["sha"] for read in gitlab.commit_reads]
 
 
 @pytest.mark.parametrize(
@@ -2463,3 +2509,46 @@ def test_terminal_throttle_during_creation_walk_leaves_creation_unverified():
     assert not any(path.endswith("/merge_requests") for path in paths)
     assert range_calls(gitlab) == []
     assert probe_calls(gitlab) == []
+
+
+def test_creation_span_message_reference_fallback_excludes_only_matching_commit():
+    ids, objects = linear_commit_chain(2)
+    objects[ids[0]]["message"] = "See merge request team/repo!42"
+    objects[ids[0]]["title"] = "See merge request team/repo!42"
+    objects[ids[1]]["message"] = "See merge request team/repo!43"
+    objects[ids[1]]["title"] = "See merge request team/repo!43"
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        42,
+        {"merge_commit_sha": None, "squash_commit_sha": ids[0]},
+    )
+    gitlab.add_merge_request_detail(
+        "team/repo",
+        43,
+        {"merge_commit_sha": None, "squash_commit_sha": None},
+    )
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [ids[1]]
+    assert result["commits"][0]["date"] == "2026-12-22 09:00"
+    assert len(gitlab.commit_reads) == 2
+    assert len(gitlab.merge_request_detail_reads) == 2

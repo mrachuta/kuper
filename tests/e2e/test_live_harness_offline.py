@@ -495,9 +495,9 @@ def test_selection_matrix_has_no_live_overlap(tmp_path):
     )
     assert sandbox.returncode == 0, sandbox.stdout + sandbox.stderr
     sandbox_nodes = _collected_nodes(sandbox.stdout)
-    assert len(sandbox_nodes) == 6
+    assert len(sandbox_nodes) == 7
     assert sandbox_nodes.isdisjoint(default_nodes | readonly_nodes)
-    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 9
+    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 10
 
 
 # --- T009/T010: opt-in guard skips before credentials, children, or sockets --
@@ -556,7 +556,7 @@ def test_live_markers_skip_without_opt_in_before_io(tmp_path):
         [str(site_dir), str(SRC_DIR)]
         + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
     )
-    for selector, expected in (("live_e2e_readonly", 1), ("live_e2e", 6)):
+    for selector, expected in (("live_e2e_readonly", 1), ("live_e2e", 7)):
         result = subprocess.run(
             [*command_base[:-1], "-m", selector, command_base[-1]],
             cwd=str(REPO_ROOT),
@@ -639,6 +639,34 @@ def test_guard_allows_get_and_records_only_allowlisted_fields():
     ]
     serialized = json.dumps(trace)
     assert "secret-query-value" not in serialized
+    assert "header-secret-value" not in serialized
+    assert "PRIVATE-TOKEN" not in serialized
+
+
+def test_guard_classifies_path_encoded_merge_request_detail_read():
+    with h.LoopbackServer() as server:
+        guard, trace = _install_loopback_guard(server.url)
+        try:
+            response = requests.get(
+                server.url + "/api/v4/projects/group%2Fsub%2Fproject/merge_requests/42",
+                headers={"PRIVATE-TOKEN": "header-secret-value"},
+                timeout=5,
+            )
+            assert response.text == "ok"
+        finally:
+            guard.restore()
+    assert trace["installed"] is True
+    assert trace["violations"] == 0
+    assert trace["requests"] == [
+        {
+            "method": "GET",
+            "endpoint_kind": "merge_request_by_path",
+            "project_id": None,
+            "commit": None,
+            "commit_range": None,
+        }
+    ]
+    serialized = json.dumps(trace)
     assert "header-secret-value" not in serialized
     assert "PRIVATE-TOKEN" not in serialized
 

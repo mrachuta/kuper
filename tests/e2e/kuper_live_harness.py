@@ -638,6 +638,9 @@ def _classify_api_path(path: str) -> tuple[str, int | None, str | None, str | No
     match = re.fullmatch(r"/projects/(\d+)/repository/branches(?:/.*)?", relative)
     if match:
         return "branches", int(match.group(1)), None, None
+    match = re.fullmatch(r"/projects/([^/]+)/merge_requests/([0-9]+)", relative)
+    if match and not match.group(1).isdigit():
+        return "merge_request_by_path", None, None, None
     match = re.fullmatch(r"/projects/(\d+)/merge_requests(?:/.*)?", relative)
     if match:
         return "merge_requests", int(match.group(1)), None, None
