@@ -25,6 +25,7 @@ from conftest import (
     sha,
 )
 from support import (
+    DecodeErrorResponse,
     FakeClock,
     FakeGitLab,
     FakeResponse,
@@ -1132,3 +1133,251 @@ def test_fractional_utc_cutoff_is_preserved_in_terminal_and_html(
     html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
     assert f"Period:</strong> {expected_period}" in html_report
     assert header_generated_date(html_report) == "2026-12-22"
+
+
+# --- 007 verify branch-creation pushes: CLI/HTML disclosure parity ----------
+
+
+def test_cli_and_html_disclose_failed_creation_scope_without_verified_zero(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            sha("1"),
+            "2026-12-22T08:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["stage"] == "push evidence"
+        and gap["scope"] == "team/repo@feature/new event 5"
+        and gap["reason"] == "unverified branch creation"
+        for gap in result["gaps"]
+    )
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    gap_line = (
+        "GAP [push evidence] team/repo@feature/new event 5: "
+        "unverified branch creation"
+    )
+    assert "Coverage status: incomplete" in out
+    assert gap_line in out
+    assert "No qualifying commits found within the verified scope." not in out
+    assert "team/repo" in out and "feature/new" in out
+    reports = html_reports(tmp_path)
+    assert len(reports) == 1
+    html_report = reports[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert gap_line in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+    assert "team/repo@feature/new event 5" in html_report
+
+
+def test_cli_and_html_preserve_verified_rows_alongside_failed_creation_gap(
+    monkeypatch, tmp_path, capsys
+):
+    verified_tip = sha("3")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            sha("2"),
+            "2026-12-22T08:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, verified_tip, "2026-12-22T10:00:00Z", event_id=6)
+    )
+    gitlab.add_range(1, A, verified_tip, [make_commit(sha("e"))])
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [sha("e")]
+    assert result["commits"][0]["date"] == "2026-12-22 10:00"
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    gap_line = (
+        "GAP [push evidence] team/repo@feature/new event 5: "
+        "unverified branch creation"
+    )
+    assert "Coverage status: incomplete" in out
+    assert gap_line in out
+    assert "eeeeeeee" in out
+    assert "No qualifying commits found within the verified scope." not in out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert gap_line in html_report
+    assert "eeeeeeee" in html_report
+    assert "2026-12-22 10:00" in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+
+
+def test_failed_creation_candidate_verified_by_another_push_keeps_verified_date(
+    monkeypatch, tmp_path, capsys
+):
+    candidate = sha("e")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_commit(1, candidate, (500, {"message": "boom"}))
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            candidate,
+            "2026-12-22T08:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, candidate, "2026-12-22T10:00:00Z", event_id=6)
+    )
+    gitlab.add_range(1, A, candidate, [make_commit(candidate)])
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [candidate]
+    assert result["commits"][0]["date"] == "2026-12-22 10:00"
+    assert any(
+        gap["reason"] == "unverified branch creation"
+        and gap["scope"] == "team/repo@feature/new event 5"
+        for gap in result["gaps"]
+    )
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "Coverage status: incomplete" in out
+    assert "eeeeeeee" in out
+    assert "2026-12-22 08:00" not in out
+    assert "unverified branch creation" in out
+    assert "No qualifying commits found within the verified scope." not in out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert "eeeeeeee" in html_report
+    assert "2026-12-22 10:00" in html_report
+    assert "2026-12-22 08:00" not in html_report
+    assert "unverified branch creation" in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+
+
+def test_failed_creation_object_payload_credentials_and_markup_are_omitted(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_commit(
+        1,
+        sha("1"),
+        DecodeErrorResponse(detail=f"parser excerpt {SECRET} <b>markup</b>"),
+    )
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            sha("1"),
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    gaps_text = json.dumps(result["gaps"])
+    assert SECRET not in gaps_text
+    assert "<b>markup</b>" not in gaps_text
+    assert "parser excerpt" not in gaps_text
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "unverified branch creation" in surface
+        assert SECRET not in surface
+        assert "<b>markup</b>" not in surface
+        assert "parser excerpt" not in surface
+
+
+def test_creation_gap_scope_markup_renders_literally_in_html(
+    monkeypatch, tmp_path, capsys
+):
+    path = "team/a&b<b>"
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, path)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            sha("1"),
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert any(
+        gap["scope"] == f"{path}@feature/new event 5"
+        and gap["reason"] == "unverified branch creation"
+        for gap in result["gaps"]
+    )
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert f"{path}@feature/new event 5" in out
+    assert "unverified branch creation" in out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert f"{path}@feature/new event 5" not in html_report
+    escaped_scope = "team/a&amp;b&lt;b&gt;@feature/new event 5"
+    assert escaped_scope in html_report
+    assert "team/a&amp;b&lt;b&gt;" in html_report
+    assert "feature/new" in html_report
+    assert "No qualifying commits found within the verified scope." not in html_report
+    assert "No qualifying commits found within the verified scope." not in out

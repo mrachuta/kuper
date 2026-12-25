@@ -1247,6 +1247,8 @@ class KuperService:
                     "action_name": action_name,
                     "commit_count": push_data.get("commit_count"),
                     "commit_count_present": "commit_count" in push_data,
+                    "commit_from_present": "commit_from" in push_data,
+                    "commit_from_raw": push_data.get("commit_from"),
                     "before": before.strip() if isinstance(before, str) else None,
                     "after": after.strip() if isinstance(after, str) else None,
                 }
@@ -1477,6 +1479,72 @@ class KuperService:
             return classification
 
         occurrences = []
+
+        def record_valid_entries(pid, event_label, branch, push, valid_entries):
+            """Apply existing author, classification and occurrence rules."""
+            path = projects[pid]["path"]
+            for sha, entry, is_merge_commit in valid_entries:
+                if transport.terminal_error is not None:
+                    break
+                author_email = entry.get("author_email").strip().lower()
+                if author_email not in allowed_emails:
+                    continue
+                classification = classify_commit(pid, sha)
+                if classification["status"] != "ok":
+                    if classification["reason"] == "commit classification unavailable":
+                        description = (
+                            f"Could not verify whether commit {sha[:8]} in "
+                            f"{event_label} is a generated merge or squash "
+                            f"result: {classification['detail']}"
+                        )
+                    else:
+                        description = (
+                            f"Merge request classification for commit {sha[:8]} "
+                            f"in {event_label} {classification['detail']}"
+                        )
+                    add_gap(
+                        "commit classification",
+                        event_label,
+                        classification["reason"],
+                        description,
+                    )
+                    if transport.terminal_error is not None:
+                        break
+                    continue
+                if classification["generated"]:
+                    continue
+                if is_merge_commit:
+                    continue
+                occurrence_source = "ordinary"
+                if branch in classification["target_branches"]:
+                    occurrence_source = "target"
+                elif branch in classification["source_branches"]:
+                    occurrence_source = "source"
+                occurrences.append(
+                    {
+                        "sha": sha,
+                        "short_sha": (
+                            entry.get("short_id")
+                            if isinstance(entry.get("short_id"), str)
+                            and entry.get("short_id")
+                            else sha[:8]
+                        ),
+                        "author_email": entry.get("author_email").strip(),
+                        "message": str(
+                            entry.get("message") or entry.get("title") or ""
+                        ).strip(),
+                        "web_url": self._commit_url(
+                            instance_url, projects[pid], sha, entry
+                        ),
+                        "project_id": pid,
+                        "repo_name": path,
+                        "branch": branch,
+                        "timestamp": push["timestamp"],
+                        "event_id": push.get("event_id"),
+                        "source": occurrence_source,
+                    }
+                )
+
         for push in pushes:
             if transport.terminal_error is not None:
                 break
@@ -1560,6 +1628,112 @@ class KuperService:
                 )
                 continue
             after = after.lower()
+            raw_from = push.get("commit_from_raw")
+            creation_base_verified = (
+                action == "created"
+                and bool(push.get("commit_from_present"))
+                and (
+                    raw_from is None
+                    or (is_full_commit_id(raw_from) and is_zero_sha(raw_from))
+                )
+            )
+            if creation_base_verified:
+                commit_count = push.get("commit_count")
+                if (
+                    isinstance(commit_count, int)
+                    and not isinstance(commit_count, bool)
+                    and commit_count == 0
+                ):
+                    # A verified branch creation declaring zero commits adds
+                    # no commits and needs no further evidence reads.
+                    continue
+                if (
+                    isinstance(commit_count, int)
+                    and not isinstance(commit_count, bool)
+                    and 1 <= commit_count <= 20
+                ):
+                    staged = []
+                    requested = after
+                    failed = False
+                    walked = set()
+                    for position in range(commit_count):
+                        can_final = position == commit_count - 1
+                        try:
+                            obj = transport.get_json(
+                                f"/api/v4/projects/{pid}/repository/commits/"
+                                f"{requested}",
+                                params={"stats": "false"},
+                                context=(
+                                    f"branch creation commit {requested[:8]} "
+                                    f"in {event_label}"
+                                ),
+                            )
+                        except GitLabTransportError:
+                            failed = True
+                            break
+                        if not isinstance(obj, dict):
+                            failed = True
+                            break
+                        raw_id = obj.get("id")
+                        if not is_full_commit_id(raw_id) or raw_id.lower() != requested:
+                            failed = True
+                            break
+                        author_email = obj.get("author_email")
+                        if (
+                            not isinstance(author_email, str)
+                            or "@" not in author_email.strip()
+                        ):
+                            failed = True
+                            break
+                        parents = obj.get("parent_ids")
+                        if not isinstance(parents, list) or not all(
+                            is_full_commit_id(parent_sha)
+                            and not is_zero_sha(parent_sha)
+                            for parent_sha in parents
+                        ):
+                            failed = True
+                            break
+                        if len(parents) > 1:
+                            failed = True
+                            break
+                        if requested in walked:
+                            failed = True
+                            break
+                        walked.add(requested)
+                        if any(parent_sha.lower() in walked for parent_sha in parents):
+                            failed = True
+                            break
+                        if not parents and not can_final:
+                            failed = True
+                            break
+                        staged.append((requested, obj, False))
+                        if can_final:
+                            break
+                        requested = parents[0].lower()
+                    if failed:
+                        add_gap(
+                            "push evidence",
+                            event_label,
+                            "unverified branch creation",
+                            "The branch-creation push's declared commits could "
+                            "not be verified from the recorded tip, so no "
+                            "commits from this push were credited.",
+                        )
+                        continue
+                    record_valid_entries(pid, event_label, branch, push, staged)
+                    if transport.terminal_error is not None:
+                        break
+                    continue
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "unverified branch creation",
+                    "The branch-creation push declares a commit count that is "
+                    "missing, malformed or outside the supported range of 0 or "
+                    "1-20 commits, so the commits added by this push cannot be "
+                    "verified.",
+                )
+                continue
             if is_zero_sha(before):
                 add_gap(
                     "push evidence",
@@ -1669,67 +1843,7 @@ class KuperService:
                     continue
                 valid_entries.append((sha, entry, len(raw_parents) >= 2))
 
-            for sha, entry, is_merge_commit in valid_entries:
-                if transport.terminal_error is not None:
-                    break
-                author_email = entry.get("author_email").strip().lower()
-                if author_email not in allowed_emails:
-                    continue
-                classification = classify_commit(pid, sha)
-                if classification["status"] != "ok":
-                    if classification["reason"] == "commit classification unavailable":
-                        description = (
-                            f"Could not verify whether commit {sha[:8]} in "
-                            f"{event_label} is a generated merge or squash "
-                            f"result: {classification['detail']}"
-                        )
-                    else:
-                        description = (
-                            f"Merge request classification for commit {sha[:8]} "
-                            f"in {event_label} {classification['detail']}"
-                        )
-                    add_gap(
-                        "commit classification",
-                        event_label,
-                        classification["reason"],
-                        description,
-                    )
-                    if transport.terminal_error is not None:
-                        break
-                    continue
-                if classification["generated"]:
-                    continue
-                if is_merge_commit:
-                    continue
-                occurrence_source = "ordinary"
-                if branch in classification["target_branches"]:
-                    occurrence_source = "target"
-                elif branch in classification["source_branches"]:
-                    occurrence_source = "source"
-                occurrences.append(
-                    {
-                        "sha": sha,
-                        "short_sha": (
-                            entry.get("short_id")
-                            if isinstance(entry.get("short_id"), str)
-                            and entry.get("short_id")
-                            else sha[:8]
-                        ),
-                        "author_email": entry.get("author_email").strip(),
-                        "message": str(
-                            entry.get("message") or entry.get("title") or ""
-                        ).strip(),
-                        "web_url": self._commit_url(
-                            instance_url, projects[pid], sha, entry
-                        ),
-                        "project_id": pid,
-                        "repo_name": path,
-                        "branch": branch,
-                        "timestamp": push["timestamp"],
-                        "event_id": push.get("event_id"),
-                        "source": occurrence_source,
-                    }
-                )
+            record_valid_entries(pid, event_label, branch, push, valid_entries)
             if transport.terminal_error is not None:
                 break
 

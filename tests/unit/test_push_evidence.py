@@ -1,6 +1,7 @@
 import pytest
 from support import (
     DecodeErrorResponse,
+    FakeClock,
     FakeGitLab,
     FakeResponse,
     NullJsonResponse,
@@ -127,7 +128,7 @@ def test_bulk_push_with_missing_ref_is_unresolved_not_broad_scan():
     assert gitlab.range_calls == []
 
 
-def test_creation_without_verified_base_is_gap_and_does_not_scan_ancestry():
+def test_creation_with_missing_commit_object_is_gap_and_does_not_scan_ancestry():
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     gitlab.events.append(
@@ -152,7 +153,13 @@ def test_creation_without_verified_base_is_gap_and_does_not_scan_ancestry():
         for gap in result["gaps"]
     )
     assert gitlab.range_calls == []
-    assert not any("/repository/commits" in path for path in gitlab.paths())
+    assert probe_calls(gitlab) == []
+    assert gitlab.commit_reads == [{"pid": "1", "sha": B, "params": {"stats": "false"}}]
+    assert gitlab.paths() == [
+        "/api/v4/events",
+        "/api/v4/projects/1",
+        f"/api/v4/projects/1/repository/commits/{B}",
+    ]
 
 
 @pytest.mark.parametrize("after", [ZERO, None])
@@ -1527,3 +1534,932 @@ def test_t039_anchor_without_query_cannot_verify(kind):
     assert expected in {gap["reason"] for gap in result["gaps"]}
     assert len(probe_calls(gitlab)) == 1
     assert len(range_calls(gitlab)) == (0 if kind == "probe" else 1)
+
+
+# --- 007 verify branch-creation pushes: US1 eligibility and verified zero ---
+
+
+@pytest.mark.parametrize("base", [None, ZERO])
+def test_creation_with_null_or_zero_base_and_zero_count_verifies_empty_without_reads(
+    base,
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            base,
+            B,
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=0,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert result["gaps"] == []
+    assert gitlab.commit_reads == []
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+    assert gitlab.paths() == ["/api/v4/events", "/api/v4/projects/1"]
+
+
+def test_null_base_rewrite_without_creation_signal_keeps_unverified_gap_without_reads():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "main",
+            None,
+            B,
+            "2026-12-22T09:00:00Z",
+            event_id=2,
+            commit_count=1,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["stage"] == "push evidence"
+        and gap["scope"] == "team/repo@main event 2"
+        and gap["reason"] == "unverified branch creation"
+        for gap in result["gaps"]
+    )
+    assert gitlab.commit_reads == []
+    assert range_calls(gitlab) == []
+
+
+@pytest.mark.parametrize("variant", ["equal_tips", "deletion"])
+def test_non_creation_controls_keep_baseline_without_object_reads(variant):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    if variant == "equal_tips":
+        event = make_push_event(
+            1, "main", A, A, "2026-12-22T09:00:00Z", event_id=1, commit_count=0
+        )
+    else:
+        event = make_push_event(
+            1,
+            "feature/old",
+            A,
+            ZERO,
+            "2026-12-22T09:00:00Z",
+            action="removed",
+            event_id=1,
+            commit_count=0,
+        )
+    gitlab.events.append(event)
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert result["gaps"] == []
+    assert gitlab.commit_reads == []
+    assert range_calls(gitlab) == []
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected_reason",
+    [
+        (
+            {"omit_commit_from": True},
+            "unverified branch creation",
+        ),
+        ({"before": "not-a-sha"}, "invalid before commit identifier"),
+        ({"after": ZERO}, "missing after commit"),
+        ({"after": "not-a-sha"}, "invalid after commit identifier"),
+    ],
+)
+def test_creation_with_omitted_or_malformed_base_or_invalid_tip_keeps_baseline_gap(
+    kwargs, expected_reason
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    event = make_push_event(
+        1,
+        "feature/new",
+        kwargs.pop("before", None),
+        kwargs.pop("after", B),
+        "2026-12-22T09:00:00Z",
+        action="created",
+        event_id=5,
+        commit_count=1,
+        **kwargs,
+    )
+    gitlab.events.append(event)
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(gap["reason"] == expected_reason for gap in result["gaps"])
+    assert gitlab.commit_reads == []
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+
+
+def test_creation_in_excluded_project_skips_creation_verification():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/excluded")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            B,
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+
+    result = run_collect(gitlab, excludes=["team/excluded"])
+
+    assert result["status"] == "complete"
+    assert result["commits"] == []
+    assert result["gaps"] == []
+    assert gitlab.commit_reads == []
+
+
+def test_out_of_period_creation_does_not_request_commit_evidence():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            B,
+            "2026-12-25T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+
+    result = run_collect(
+        gitlab,
+        start="2026-12-22",
+        end="2026-12-22",
+        now="2026-12-26T00:00:00Z",
+    )
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert gitlab.commit_reads == []
+
+
+def linear_commit_chain(length):
+    """Return (ids, objects) for a linear chain with the root last."""
+    ids = [f"{i:040x}" for i in range(1, length + 1)]
+    objects = {}
+    for index, commit_id in enumerate(ids):
+        parents = [ids[index + 1]] if index + 1 < length else []
+        objects[commit_id] = make_commit(commit_id, parent_ids=parents)
+    return ids, objects
+
+
+@pytest.mark.parametrize(
+    "count,base",
+    [(1, None), (1, ZERO), (3, None), (20, ZERO)],
+)
+def test_creation_span_verifies_exact_declared_objects_without_next_older_read(
+    count, base
+):
+    ids, objects = linear_commit_chain(25)
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.unsupported_range = True
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            base,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=count,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == ids[:count]
+    assert all(row["date"] == "2026-12-22 09:00" for row in result["commits"])
+    assert all(row["branch"] == "feature/new" for row in result["commits"])
+    assert gitlab.commit_reads == [
+        {"pid": "1", "sha": commit_id, "params": {"stats": "false"}}
+        for commit_id in ids[:count]
+    ]
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+    paths = gitlab.paths()
+    assert paths[:2] == ["/api/v4/events", "/api/v4/projects/1"]
+    assert all(
+        path.startswith("/api/v4/projects/1/repository/commits/") for path in paths[2:]
+    )
+    assert not any("ref_name" in str(call.get("params") or {}) for call in gitlab.calls)
+    assert not any(
+        path.endswith("/merge_requests") and "/repository/commits/" not in path
+        for path in paths
+    )
+    assert not any("/repository/branches" in path for path in paths)
+    assert not any("/repository/compare" in path for path in paths)
+    assert not any("/repository/refs" in path for path in paths)
+
+
+def test_creation_span_accepts_explicit_root_at_final_position_without_extra_read():
+    tip = sha("a")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_commit(1, tip, make_commit(tip, parent_ids=[]))
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/root",
+            None,
+            tip,
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [tip]
+    assert gitlab.commit_reads == [
+        {"pid": "1", "sha": tip, "params": {"stats": "false"}}
+    ]
+    assert gitlab.paths() == [
+        "/api/v4/events",
+        "/api/v4/projects/1",
+        f"/api/v4/projects/1/repository/commits/{tip}",
+        f"/api/v4/projects/1/repository/commits/{tip}/merge_requests",
+    ]
+
+
+def test_creation_span_premature_root_is_unverified_and_reads_stop():
+    tip = sha("a")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_commit(1, tip, make_commit(tip, parent_ids=[]))
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/root",
+            None,
+            tip,
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["stage"] == "push evidence"
+        and gap["scope"] == "team/repo@feature/root event 5"
+        and gap["reason"] == "unverified branch creation"
+        for gap in result["gaps"]
+    )
+    assert gitlab.commit_reads == [
+        {"pid": "1", "sha": tip, "params": {"stats": "false"}}
+    ]
+    assert not any(path.endswith("/merge_requests") for path in gitlab.paths())
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+
+
+def test_creation_span_qualifies_authors_and_generated_results_with_push_utc_date():
+    ids, objects = linear_commit_chain(4)
+    objects[ids[1]] = make_commit(
+        ids[1], email="colleague@example.com", parent_ids=[ids[2]]
+    )
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    path = f"/api/v4/projects/1/repository/commits/{ids[2]}/merge_requests"
+    gitlab.sequences[path] = [
+        FakeResponse([], links={"next": {"url": path + "?page=2"}}),
+        FakeResponse(
+            [
+                {
+                    "iid": 9,
+                    "merge_commit_sha": ids[2],
+                    "squash_commit_sha": None,
+                    "source_branch": "feature/new",
+                    "target_branch": "main",
+                }
+            ]
+        ),
+    ]
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=3,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [ids[0]]
+    assert result["commits"][0]["date"] == "2026-12-22 09:00"
+    assert any(
+        f"/repository/commits/{ids[2]}/merge_requests" in call["url"]
+        and "page=2" in call["url"]
+        for call in gitlab.calls
+    )
+
+
+def test_creation_span_dedups_full_id_by_earliest_qualifying_push():
+    ids, objects = linear_commit_chain(3)
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            ZERO,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", A, C, "2026-12-22T10:00:00Z", event_id=6)
+    )
+    gitlab.add_range(1, A, C, [make_commit(ids[1])])
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    rows = {row["sha"]: row for row in result["commits"]}
+    assert set(rows) == {ids[0], ids[1]}
+    assert rows[ids[0]]["date"] == "2026-12-22 09:00"
+    assert rows[ids[1]]["date"] == "2026-12-22 09:00"
+    assert len(result["commits"]) == 2
+
+
+def test_creation_span_keeps_distinct_full_ids_sharing_short_id_separate():
+    ids, objects = linear_commit_chain(3)
+    objects[ids[0]]["short_id"] = "abcd1234"
+    objects[ids[1]]["short_id"] = "abcd1234"
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [ids[0], ids[1]]
+    assert all(row["short_sha"] == "abcd1234" for row in result["commits"])
+
+
+# --- 007 verify branch-creation pushes: US2 unverified outcomes --------------
+
+
+@pytest.mark.parametrize(
+    "count_kwargs,base",
+    [
+        ({"omit_commit_count": True}, None),
+        ({"commit_count": None}, ZERO),
+        ({"commit_count": -1}, None),
+        ({"commit_count": True}, ZERO),
+        ({"commit_count": False}, None),
+        ({"commit_count": "3"}, ZERO),
+        ({"commit_count": 1.0}, None),
+        ({"commit_count": 21}, ZERO),
+    ],
+)
+def test_creation_with_unsupported_count_is_scoped_gap_without_reads(
+    count_kwargs, base
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            base,
+            B,
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            **count_kwargs,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    gaps = [
+        gap
+        for gap in result["gaps"]
+        if gap["stage"] == "push evidence"
+        and gap["scope"] == "team/repo@feature/new event 5"
+        and gap["reason"] == "unverified branch creation"
+    ]
+    assert len(gaps) == 1
+    assert "commit count" in gaps[0]["description"].lower()
+    assert "merge request membership" not in gaps[0]["description"].lower()
+    assert gitlab.commit_reads == []
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+    assert not any(path.endswith("/merge_requests") for path in gitlab.paths())
+
+
+def test_creation_count_cap_is_inclusive_twenty_and_rejects_twenty_one():
+    ids, objects = linear_commit_chain(21)
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/twenty",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=20,
+        )
+    )
+
+    accepted = run_collect(gitlab)
+
+    assert accepted["status"] == "complete"
+    assert accepted["gaps"] == []
+    assert [row["sha"] for row in accepted["commits"]] == ids[:20]
+    assert len(gitlab.commit_reads) == 20
+
+    over = FakeGitLab()
+    over.add_project(1, "team/repo")
+    over.events.append(
+        make_push_event(
+            1,
+            "feature/too-many",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=6,
+            commit_count=21,
+        )
+    )
+    rejected = run_collect(over)
+
+    assert rejected["status"] == "incomplete"
+    assert rejected["commits"] == []
+    assert any(
+        gap["reason"] == "unverified branch creation"
+        and gap["scope"] == "team/repo@feature/too-many event 6"
+        for gap in rejected["gaps"]
+    )
+    assert over.commit_reads == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unavailable",
+        "null_body",
+        "non_object_body",
+        "id_mismatch",
+        "missing_author_email",
+        "invalid_author_email_nonmatching",
+        "invalid_parent_entry",
+        "zero_parent_entry",
+        "repeated_id",
+        "atomic_discard",
+    ],
+)
+def test_creation_with_invalid_commit_evidence_is_atomic_unverified_gap(case):
+    ids, objects = linear_commit_chain(3)
+    count = 2
+    if case == "missing_author_email":
+        objects[ids[1]] = make_commit(ids[1], parent_ids=[ids[2]])
+        objects[ids[1]]["author_email"] = None
+    elif case == "invalid_author_email_nonmatching":
+        objects[ids[1]] = make_commit(ids[1], email="not-an-email", parent_ids=[ids[2]])
+    elif case == "invalid_parent_entry":
+        objects[ids[1]] = make_commit(ids[1], parent_ids=["not-a-sha"])
+    elif case == "zero_parent_entry":
+        objects[ids[1]] = make_commit(ids[1], parent_ids=[ZERO])
+    elif case == "repeated_id":
+        objects[ids[1]] = make_commit(ids[1], parent_ids=[ids[0]])
+    elif case == "id_mismatch":
+        objects[ids[0]]["id"] = sha("f")
+    elif case == "atomic_discard":
+        objects[ids[1]]["parent_ids"] = [ids[2]]
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    if case == "unavailable":
+        gitlab.commits[("1", ids[0])] = (404, {"message": "not found"})
+    elif case == "null_body":
+        gitlab.commits[("1", ids[0])] = NullJsonResponse()
+    elif case == "non_object_body":
+        gitlab.commits[("1", ids[0])] = FakeResponse("not an object")
+    elif case == "atomic_discard":
+        gitlab.commits[("1", ids[1])] = NullJsonResponse()
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=count,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["stage"] == "push evidence"
+        and gap["scope"] == "team/repo@feature/new event 5"
+        and gap["reason"] == "unverified branch creation"
+        for gap in result["gaps"]
+    )
+    assert gitlab.commit_reads
+    assert gitlab.commit_reads[0]["sha"] == ids[0]
+    assert all(read["sha"] in ids[:count] for read in gitlab.commit_reads)
+    assert not any(path.endswith("/merge_requests") for path in gitlab.paths())
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+
+
+def test_creation_span_validates_then_filters_valid_nonmatching_author():
+    ids, objects = linear_commit_chain(3)
+    objects[ids[1]] = make_commit(
+        ids[1], email="colleague@example.com", parent_ids=[ids[2]]
+    )
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [ids[0]]
+    assert [read["sha"] for read in gitlab.commit_reads] == ids[:2]
+    classification_paths = [
+        path for path in gitlab.paths() if path.endswith("/merge_requests")
+    ]
+    assert classification_paths == [
+        f"/api/v4/projects/1/repository/commits/{ids[0]}/merge_requests"
+    ]
+
+
+@pytest.mark.parametrize(
+    "case,count,expected_read_count,expect_complete",
+    [
+        ("tip_multi", 1, 1, False),
+        ("middle_multi", 3, 2, False),
+        ("final_multi", 2, 2, False),
+        ("beyond_boundary", 1, 1, True),
+    ],
+)
+def test_creation_multi_parent_object_invalidates_whole_span(
+    case, count, expected_read_count, expect_complete
+):
+    ids, objects = linear_commit_chain(5)
+    if case == "tip_multi":
+        objects[ids[0]] = make_commit(ids[0], parent_ids=[ids[1], ids[2]])
+    elif case == "middle_multi":
+        objects[ids[1]] = make_commit(ids[1], parent_ids=[ids[2], ids[3]])
+    elif case == "final_multi":
+        objects[ids[1]] = make_commit(ids[1], parent_ids=[ids[2], ids[3]])
+    else:
+        objects[ids[1]] = make_commit(ids[1], parent_ids=[ids[2], ids[3]])
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=count,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert [read["sha"] for read in gitlab.commit_reads] == ids[:expected_read_count]
+    if expect_complete:
+        assert result["status"] == "complete"
+        assert result["gaps"] == []
+        assert [row["sha"] for row in result["commits"]] == [ids[0]]
+        assert [
+            path for path in gitlab.paths() if path.endswith("/merge_requests")
+        ] == [f"/api/v4/projects/1/repository/commits/{ids[0]}/merge_requests"]
+    else:
+        assert result["status"] == "incomplete"
+        assert result["commits"] == []
+        assert any(
+            gap["stage"] == "push evidence"
+            and gap["scope"] == "team/repo@feature/new event 5"
+            and gap["reason"] == "unverified branch creation"
+            for gap in result["gaps"]
+        )
+        assert not any(path.endswith("/merge_requests") for path in gitlab.paths())
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+
+
+@pytest.mark.parametrize("classification_case", ["unavailable", "malformed"])
+def test_creation_span_classification_gap_stays_separate_and_keeps_other_rows(
+    classification_case,
+):
+    ids, objects = linear_commit_chain(3)
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    if classification_case == "unavailable":
+        gitlab.commit_mrs[("1", ids[1])] = (500, {"message": "boom"})
+        expected_reason = "commit classification unavailable"
+    else:
+        gitlab.commit_mrs[("1", ids[1])] = [{"iid": 4}]
+        expected_reason = "malformed classification response"
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [ids[0]]
+    assert any(
+        gap["stage"] == "commit classification"
+        and gap["scope"] == "team/repo@feature/new event 5"
+        and gap["reason"] == expected_reason
+        for gap in result["gaps"]
+    )
+    assert not any(
+        gap["reason"] == "unverified branch creation" for gap in result["gaps"]
+    )
+    assert [read["sha"] for read in gitlab.commit_reads] == ids[:2]
+    assert not any(
+        path == "/api/v4/projects/1/merge_requests" for path in gitlab.paths()
+    )
+    assert not any(
+        "/merge_requests/" in path and path.endswith("/commits")
+        for path in gitlab.paths()
+    )
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []
+
+
+def test_failed_creation_membership_makes_no_mr_or_classification_lookup():
+    tip = sha("e")
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_mr(
+        1,
+        7,
+        source_branch="feature/new",
+        target_branch="main",
+        sha=tip,
+        commits=[make_commit(tip)],
+    )
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            tip,
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(gap["reason"] == "unverified branch creation" for gap in result["gaps"])
+    assert not any(
+        path.endswith("/merge_requests") and "/repository/commits/" not in path
+        for path in gitlab.paths()
+    )
+    assert not any(
+        path.endswith("/merge_requests") and "/repository/commits/" in path
+        for path in gitlab.paths()
+    )
+    assert not any(
+        "/merge_requests/" in path and path.endswith("/commits")
+        for path in gitlab.paths()
+    )
+
+
+def test_verified_creation_span_candidates_are_not_expanded_by_merge_requests():
+    ids, objects = linear_commit_chain(2)
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.add_mr(
+        1,
+        7,
+        source_branch="feature/new",
+        target_branch="main",
+        sha=ids[0],
+        commits=[make_commit(ids[0]), make_commit(sha("9"))],
+    )
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            ZERO,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=1,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [ids[0]]
+    assert [read["sha"] for read in gitlab.commit_reads] == [ids[0]]
+    assert not any("/merge_requests/7/commits" in path for path in gitlab.paths())
+    assert not any(
+        path == "/api/v4/projects/1/merge_requests" for path in gitlab.paths()
+    )
+
+
+def test_creation_span_walk_obeys_shared_rate_gate_ceiling():
+    clock = FakeClock()
+    ids, objects = linear_commit_chain(3)
+    gitlab = FakeGitLab(clock)
+    gitlab.add_project(1, "team/repo")
+    for commit_id, obj in objects.items():
+        gitlab.add_commit(1, commit_id, obj)
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "complete"
+    assert [row["sha"] for row in result["commits"]] == ids[:2]
+    starts = [call["at"] for call in gitlab.calls]
+    assert len(starts) >= 6
+    for index, start in enumerate(starts):
+        window = [at for at in starts[index:] if at < start + 1.0]
+        assert len(window) <= 3
+    assert clock.sleeps
+
+
+def test_terminal_throttle_during_creation_walk_leaves_creation_unverified():
+    clock = FakeClock()
+    ids, objects = linear_commit_chain(3)
+    gitlab = FakeGitLab(clock)
+    gitlab.add_project(1, "team/repo")
+    gitlab.add_commit(1, ids[0], objects[ids[0]])
+    throttle = FakeResponse(
+        {"message": "too many requests"}, status_code=429, headers={"Retry-After": "1"}
+    )
+    path = f"/api/v4/projects/1/repository/commits/{ids[1]}"
+    gitlab.sequences[path] = [throttle, throttle]
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "feature/new",
+            None,
+            ids[0],
+            "2026-12-22T09:00:00Z",
+            action="created",
+            event_id=5,
+            commit_count=2,
+        )
+    )
+
+    result = run_collect(gitlab)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert any(
+        gap["stage"] == "push evidence"
+        and gap["scope"] == "team/repo@feature/new event 5"
+        and gap["reason"] == "unverified branch creation"
+        for gap in result["gaps"]
+    )
+    request_limit = [gap for gap in result["gaps"] if gap["stage"] == "request limit"]
+    assert len(request_limit) == 1
+    assert request_limit[0]["reason"] == "terminal throttling stop"
+    paths = gitlab.paths()
+    assert paths == [
+        "/api/v4/events",
+        "/api/v4/projects/1",
+        f"/api/v4/projects/1/repository/commits/{ids[0]}",
+        path,
+        path,
+    ]
+    assert not any(path.endswith("/merge_requests") for path in paths)
+    assert range_calls(gitlab) == []
+    assert probe_calls(gitlab) == []

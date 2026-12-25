@@ -163,6 +163,9 @@ def make_push_event(
     ref_type="branch",
     ref=None,
     commit_count=1,
+    action_name=None,
+    omit_commit_from=False,
+    omit_commit_count=False,
 ):
     if ref is None:
         ref = f"refs/heads/{branch}" if branch is not None else None
@@ -170,17 +173,21 @@ def make_push_event(
         "action": action,
         "ref": ref,
         "ref_type": ref_type,
-        "commit_from": before,
         "commit_to": after,
-        "commit_count": commit_count,
     }
-    return {
-        "id": event_id if event_id is not None else pid * 1000,
-        "action_name": (
+    if not omit_commit_from:
+        push_data["commit_from"] = before
+    if not omit_commit_count:
+        push_data["commit_count"] = commit_count
+    if action_name is None:
+        action_name = (
             "pushed new"
             if action == "created"
             else ("deleted" if action == "removed" else "pushed to")
-        ),
+        )
+    return {
+        "id": event_id if event_id is not None else pid * 1000,
+        "action_name": action_name,
         "project_id": pid,
         "created_at": at,
         "push_data": push_data,
@@ -237,6 +244,8 @@ class FakeGitLab:
         self.range_calls = []
         self.unsupported_range = False
         self.diffs = {}
+        self.commits = {}
+        self.commit_reads = []
         self.sequences = {}
         self.overrides = {}
         self.calls = []
@@ -287,6 +296,10 @@ class FakeGitLab:
 
     def add_diff(self, pid, sha, entries):
         self.diffs[(str(pid), sha)] = entries
+
+    def add_commit(self, pid, sha, value):
+        self.commits[(str(pid), str(sha).lower())] = value
+        return value
 
     def _resolve(self, value, params):
         if isinstance(value, Exception):
@@ -380,6 +393,22 @@ class FakeGitLab:
                     }
                 ]
             )
+        match = re.match(r"^/api/v4/projects/(\d+)/repository/commits/([^/]+)$", path)
+        if match:
+            pid, sha = match.group(1), match.group(2)
+            self.commit_reads.append(
+                {
+                    "pid": pid,
+                    "sha": sha,
+                    "params": (
+                        dict(params) if isinstance(params, dict) else query_params
+                    ),
+                }
+            )
+            key = (pid, sha.lower())
+            if key not in self.commits:
+                return FakeResponse({"message": "404 Not found"}, status_code=404)
+            return self._resolve(self.commits[key], params)
         match = re.match(r"^/api/v4/projects/(\d+)$", path)
         if match:
             pid = match.group(1)
