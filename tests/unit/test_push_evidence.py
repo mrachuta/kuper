@@ -27,7 +27,12 @@ def range_calls(gitlab):
         call
         for call in gitlab.range_calls
         if call["ref_name"].partition("..")[0] != call["ref_name"].partition("..")[2]
+        and str(call.get("params", {}).get("per_page")) != "1"
     ]
+
+
+def reverse_calls(gitlab):
+    return list(gitlab.reverse_range_calls)
 
 
 def test_multi_commit_ordinary_update_reports_only_eligible_authors():
@@ -104,6 +109,11 @@ def test_repeated_and_distinct_ranges_preserve_earliest_timestamps_and_cache_loo
     assert rows[sha("2")]["date"] == "2026-12-22 08:00"
     assert rows[sha("3")]["date"] == "2026-12-22 09:00"
     assert len(range_calls(gitlab)) == 2
+    assert [call["ref_name"] for call in reverse_calls(gitlab)] == [
+        f"{B}..{A}",
+        f"{C}..{B}",
+    ]
+    assert all(call["params"]["per_page"] == 1 for call in reverse_calls(gitlab))
 
 
 def test_bulk_push_with_missing_ref_is_unresolved_not_broad_scan():
@@ -347,6 +357,7 @@ def test_push_range_uses_direct_revision_range_and_no_compare_or_diff_when_off()
     assert [row["sha"] for row in result["commits"]] == [sha("1")]
     assert leaked_by_merge_base["id"] not in str(result["commits"])
     assert [call["ref_name"] for call in range_calls(gitlab)] == [f"{A}..{B}"]
+    assert [call["ref_name"] for call in reverse_calls(gitlab)] == [f"{B}..{A}"]
     paths = gitlab.paths()
     assert not any("/repository/compare" in path for path in paths)
     assert not any(path.endswith("/diff") for path in paths)
@@ -374,6 +385,9 @@ def test_divergent_rewritten_history_reports_only_direct_range_commits():
     assert dropped_commit["id"] not in str(result["commits"])
     assert [call["ref_name"] for call in range_calls(gitlab)] == [
         f"{old_tip}..{rewritten_tip}"
+    ]
+    assert [call["ref_name"] for call in reverse_calls(gitlab)] == [
+        f"{rewritten_tip}..{old_tip}"
     ]
     assert not any("/repository/compare" in path for path in gitlab.paths())
 
@@ -780,9 +794,16 @@ def test_probe_runs_once_and_exact_ranges_are_direct_for_compatible_instance():
     assert sorted(row["sha"] for row in result["commits"]) == [sha("1"), sha("2")]
     assert result["gaps"] == []
     assert len(probe_calls(gitlab)) == 1
-    assert probe_calls(gitlab)[0] == {"pid": "1", "ref_name": f"{A}..{A}"}
+    assert probe_calls(gitlab)[0] == {
+        "pid": "1",
+        "ref_name": f"{A}..{A}",
+        "params": {"ref_name": f"{A}..{A}", "per_page": 1},
+    }
     assert sorted(call["ref_name"] for call in range_calls(gitlab)) == sorted(
         [f"{A}..{B}", f"{A}..{C}"]
+    )
+    assert sorted(call["ref_name"] for call in reverse_calls(gitlab)) == sorted(
+        [f"{B}..{A}", f"{C}..{A}"]
     )
     assert not any("/repository/compare" in path for path in gitlab.paths())
     assert not any(path.endswith("/diff") for path in gitlab.paths())
@@ -951,6 +972,9 @@ def test_divergent_and_verified_empty_direct_ranges_avoid_merge_base_rows():
     assert result["gaps"] == []
     assert sorted(call["ref_name"] for call in range_calls(gitlab)) == sorted(
         [f"{old_tip}..{rewritten_tip}", f"{A}..{B}"]
+    )
+    assert sorted(call["ref_name"] for call in reverse_calls(gitlab)) == sorted(
+        [f"{rewritten_tip}..{old_tip}", f"{B}..{A}"]
     )
 
 
@@ -1354,6 +1378,7 @@ def test_real_response_multivalued_link_follows_to_nonempty_later_page(kind):
         assert result["gaps"] == []
         assert [row["sha"] for row in result["commits"]] == [sha("1")]
         assert len(range_calls(gitlab)) == 2
+        assert len(reverse_calls(gitlab)) == 1
         assert len(probe_calls(gitlab)) == 1
 
 
@@ -1459,6 +1484,7 @@ def test_real_response_quoted_semicolon_link_handling(kind, header):
         assert result["gaps"] == []
         assert [row["sha"] for row in result["commits"]] == [sha("1")]
         assert len(range_calls(gitlab)) == 2
+        assert len(reverse_calls(gitlab)) == 1
         assert len(probe_calls(gitlab)) == 1
 
 

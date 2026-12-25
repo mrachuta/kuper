@@ -489,3 +489,144 @@ def test_slash_only_and_blank_excludes_absent_from_effective_scope():
     assert kuper.normalize_excludes(["/", "//", "   ", "", " / "]) == []
     result = run_collect(FakeGitLab(), excludes=["/", "//", "   ", "team/repo/"])
     assert result["scope"]["excludes"] == ["team/repo"]
+
+
+def _advisory_result(advisories, commits=None, status="complete"):
+    result = _result(commits, status=status)
+    result["advisories"] = advisories
+    return result
+
+
+def test_cli_renders_non_fatal_advisory_section_and_metadata(
+    monkeypatch, tmp_path, capsys
+):
+    start_date = "2026-12-22"
+    _fix_report_clock(
+        monkeypatch,
+        datetime.datetime(2026, 12, 22, 12, 0, tzinfo=datetime.timezone.utc),
+    )
+    monkeypatch.chdir(tmp_path)
+    advisories = [
+        {
+            "advisory_type": "rewritten_third_party_commits",
+            "path_with_namespace": "team/zeta",
+            "branch": "main",
+            "occurrence_count": 3,
+        },
+        {
+            "advisory_type": "history_rewrite",
+            "path_with_namespace": "team/alpha",
+            "branch": "main",
+            "occurrence_count": 2,
+        },
+    ]
+    result = _advisory_result(advisories, commits=[_row(start=start_date)])
+    captured = {}
+
+    def fake_generate_report(
+        self, commits, report_title, output_filename, report_meta=None, secret=None
+    ):
+        captured["meta"] = report_meta
+        return tmp_path / output_filename
+
+    monkeypatch.setattr(kuper_cli.KuperOutput, "generate_report", fake_generate_report)
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            start_date,
+            "--report",
+        ],
+    )
+    install_cli_service(monkeypatch, result)
+    monkeypatch.setattr(
+        kuper_cli, "utc_generation_timestamp", lambda now=None: "2026-12-22 12:34 UTC"
+    )
+
+    kuper_cli.main()
+
+    out = capsys.readouterr().out
+    assert "Coverage status: complete" in out
+    assert "Advisories:" in out
+    lines = out.splitlines()
+    first = next(
+        line for line in lines if line.strip().startswith("ADVISORY [history_rewrite]")
+    )
+    second = next(
+        line
+        for line in lines
+        if line.strip().startswith("ADVISORY [rewritten_third_party_commits]")
+    )
+    assert "ADVISORY [history_rewrite] team/alpha @ main: 2" in first
+    assert "ADVISORY [rewritten_third_party_commits] team/zeta @ main: 3" in second
+    assert lines.index("Advisories:") < lines.index(first)
+    assert lines.index(first) < lines.index(second)
+    assert captured["meta"]["report_advisory_lines"] == (
+        "ADVISORY [history_rewrite] team/alpha @ main: 2\n"
+        "ADVISORY [rewritten_third_party_commits] team/zeta @ main: 3"
+    )
+    assert "report_advisories" not in captured["meta"]
+
+
+def test_cli_omits_advisory_section_and_keeps_verified_zero_wording(
+    monkeypatch, tmp_path, capsys
+):
+    start_date = "2026-12-22"
+    _fix_report_clock(
+        monkeypatch,
+        datetime.datetime(2026, 12, 22, 12, 0, tzinfo=datetime.timezone.utc),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            start_date,
+        ],
+    )
+    install_cli_service(monkeypatch, _advisory_result([]))
+
+    kuper_cli.main()
+
+    out = capsys.readouterr().out
+    assert "Advisories:" not in out
+    assert "No qualifying commits found within the verified scope." in out
+
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper.py",
+            "--instance",
+            "https://gitlab.com",
+            "--start-date",
+            start_date,
+        ],
+    )
+    with_adv = _advisory_result(
+        [
+            {
+                "advisory_type": "history_rewrite",
+                "path_with_namespace": "team/repo",
+                "branch": "main",
+                "occurrence_count": 1,
+            }
+        ]
+    )
+    install_cli_service(monkeypatch, with_adv)
+
+    kuper_cli.main()
+
+    output = capsys.readouterr().out
+    assert "Coverage status: complete" in output
+    assert "Advisories:" in output
+    assert "ADVISORY [history_rewrite] team/repo @ main: 1" in output
+    assert "No qualifying commits found within the verified scope." in output

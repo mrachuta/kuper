@@ -129,6 +129,9 @@ def make_real_response(
     return response
 
 
+_UNSET = object()
+
+
 def make_commit(
     sha,
     email="dev@example.com",
@@ -137,8 +140,9 @@ def make_commit(
     created_at="2026-11-30T10:00:00Z",
     parent_ids=None,
     web_url=None,
+    committer_email=_UNSET,
 ):
-    return {
+    commit = {
         "id": sha,
         "short_id": short_id or sha[:8],
         "author_email": email,
@@ -150,6 +154,9 @@ def make_commit(
         "title": (message or f"Commit {sha[:8]}").splitlines()[0],
         "parent_ids": parent_ids or [],
     }
+    if committer_email is not _UNSET:
+        commit["committer_email"] = committer_email
+    return commit
 
 
 def make_push_event(
@@ -244,6 +251,8 @@ class FakeGitLab:
         self.ranges = {}
         self.range_sequences = {}
         self.range_calls = []
+        self.reverse_ranges = {}
+        self.reverse_range_calls = []
         self.unsupported_range = False
         self.diffs = {}
         self.commits = {}
@@ -262,6 +271,12 @@ class FakeGitLab:
     def add_range(self, pid, before, after, commits, failure=None):
         value = failure if failure is not None else commits
         self.ranges[(str(pid), before, after)] = value
+
+    def add_reverse_range(self, pid, after, before, commits=None, failure=None):
+        value = failure if failure is not None else commits
+        if commits is None and failure is None:
+            value = []
+        self.reverse_ranges[(str(pid), after, before)] = value
 
     def add_commit_mr(self, pid, sha, mr):
         self.commit_mrs.setdefault((str(pid), sha), []).append(mr)
@@ -379,7 +394,13 @@ class FakeGitLab:
         if match:
             pid = match.group(1)
             ref_name = str((query_params or {}).get("ref_name") or "")
-            self.range_calls.append({"pid": pid, "ref_name": ref_name})
+            self.range_calls.append(
+                {
+                    "pid": pid,
+                    "ref_name": ref_name,
+                    "params": dict(query_params or {}),
+                }
+            )
             if ".." not in ref_name:
                 raise AssertionError(
                     f"Push-range lookup must use a revision range, got {ref_name!r}"
@@ -394,6 +415,19 @@ class FakeGitLab:
                     return self._resolve(sequence.pop(0), params)
                 if self.unsupported_range:
                     return FakeResponse([make_commit("0" * 40)])
+                return FakeResponse([])
+            per_page = (query_params or {}).get("per_page")
+            if str(per_page) == "1":
+                self.reverse_range_calls.append(
+                    {
+                        "pid": pid,
+                        "ref_name": ref_name,
+                        "params": dict(query_params or {}),
+                    }
+                )
+                reverse_key = (pid, before, after)
+                if reverse_key in self.reverse_ranges:
+                    return self._resolve(self.reverse_ranges[reverse_key], params)
                 return FakeResponse([])
             key = (pid, before, after)
             if key in self.range_sequences:

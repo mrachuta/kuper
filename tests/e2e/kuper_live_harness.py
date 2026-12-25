@@ -1898,6 +1898,40 @@ def validate_git_args(args: Iterable[str], *, run_id: str) -> list[str]:
     return items
 
 
+def validate_force_push_args(
+    args: Iterable[str], *, run_id: str, ref: str, expected_tip: str
+) -> list[str]:
+    """Validate one explicit leased force-push to a run-owned branch."""
+    items = [str(item) for item in args]
+    _validate_run_id(run_id)
+    validate_owned_ref(ref, run_id)
+    if (
+        not isinstance(expected_tip, str)
+        or not _HEX40_RE.match(expected_tip)
+        or expected_tip == "0" * 40
+    ):
+        raise AuthorizationError("force-push requires a full nonzero prior tip")
+    if len(items) != 4 or items[0] != "push" or items[2] != "origin":
+        raise AuthorizationError("force-push requires one explicit owned refspec")
+    expected_lease = f"--force-with-lease={ref}:{expected_tip}"
+    if items[1] != expected_lease:
+        raise AuthorizationError("force-push requires an explicit owned-branch lease")
+    for item in items:
+        if "\n" in item or "\r" in item or "\x00" in item:
+            raise AuthorizationError("Git arguments contain control characters")
+        if "://" in item or re.match(r"^[^ ]+@[^ ]+:", item):
+            raise AuthorizationError("URL or token-bearing Git arguments were rejected")
+    refspec = items[3]
+    if refspec.startswith(("+", "-")) or "*" in refspec or refspec.count(":") != 1:
+        raise AuthorizationError("force-push refspec must be explicit and unforced")
+    source, dest = refspec.split(":", 1)
+    validate_owned_ref(dest, run_id)
+    validate_owned_ref(source, run_id)
+    if dest != ref:
+        raise AuthorizationError("force-push must target the leased owned branch")
+    return items
+
+
 def _local_git_env(alias: str) -> dict[str, str]:
     return build_git_env(alias)
 
@@ -1951,10 +1985,16 @@ def run_git_ssh(
     *,
     extra_env: Mapping[str, str] | None = None,
     timeout: float = 120.0,
+    force_lease: tuple[str, str] | None = None,
 ) -> str:
     """Run a constrained Git command with pinned SSH and isolated config."""
     validated_alias = validate_ssh_alias(alias)
-    items = validate_git_args(args, run_id=run_id)
+    if force_lease is not None:
+        items = validate_force_push_args(
+            args, run_id=run_id, ref=force_lease[0], expected_tip=force_lease[1]
+        )
+    else:
+        items = validate_git_args(args, run_id=run_id)
     env = build_git_env(validated_alias)
     if extra_env:
         for key, value in extra_env.items():
@@ -1990,6 +2030,34 @@ def run_git_ssh(
             f"git {items[0]} failed with exit status {result.returncode}"
         )
     return result.stdout.strip()
+
+
+def force_push_owned_branch(
+    repo_dir: Path | str,
+    run_id: str,
+    alias: str,
+    branch: str,
+    *,
+    expected_tip: str,
+    timeout: float = 120.0,
+) -> str:
+    """Force-rewrite one run-owned branch with an explicit prior-tip lease."""
+    validate_owned_branch_name(branch, run_id)
+    ref = f"refs/heads/{branch}"
+    args = [
+        "push",
+        f"--force-with-lease={ref}:{expected_tip}",
+        "origin",
+        f"{ref}:{ref}",
+    ]
+    return run_git_ssh(
+        repo_dir,
+        run_id,
+        alias,
+        args,
+        timeout=timeout,
+        force_lease=(ref, expected_tip),
+    )
 
 
 _SUBMITTABLE_OPS = {

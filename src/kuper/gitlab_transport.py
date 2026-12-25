@@ -824,6 +824,46 @@ class GitLabTransport:
         return data
 
     @_protect_diagnostics
+    def get_list_page(self, url, params=None, timeout=None, context="GitLab data"):
+        """Read one JSON-list page without following continuation links."""
+        self._raise_if_terminal()
+        current_url = self._validate_origin(self._resolve(url), context)
+        response = self._request(current_url, params, timeout, context)
+        page = self._decode_json(response, context)
+        if not isinstance(page, list):
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: expected a list response",
+                kind=KIND_WRONG_SHAPE,
+            )
+        if page:
+            return page
+        has_raw_link, next_info = self._raw_next_link(response, context)
+        if has_raw_link:
+            if next_info is not None:
+                raise GitLabReadFailure(
+                    f"Could not fetch {context}: an empty page still advertises "
+                    "a pagination continuation",
+                    kind=KIND_CONTINUATION,
+                )
+            return page
+        raw_links = getattr(response, "links", None)
+        if not raw_links:
+            return page
+        if not isinstance(raw_links, dict):
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: pagination links are malformed",
+                kind=KIND_CONTINUATION,
+            )
+        next_info = self._next_link_info(raw_links, context)
+        if next_info is not None:
+            raise GitLabReadFailure(
+                f"Could not fetch {context}: an empty page still advertises a "
+                "pagination continuation",
+                kind=KIND_CONTINUATION,
+            )
+        return page
+
+    @_protect_diagnostics
     def get_paginated(self, url, params=None, timeout=None, context="GitLab data"):
         """Follow same-origin next links explicitly, detecting cycles."""
         self._raise_if_terminal()

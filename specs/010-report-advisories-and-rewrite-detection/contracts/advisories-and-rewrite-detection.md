@@ -1,0 +1,50 @@
+# Contract: Advisories, Rewrite Detection and Amended Live Verification
+
+This extends the [001 CLI contract](../../001-trustworthy-commit-reporting/contracts/cli.md), [002 HTML contract](../../002-html-commit-report/contracts/cli.md), [004 GitLab read/result contract](../../004-gitlab-compatibility/contracts/gitlab-compatibility.md), [005 redaction contract](../../005-redaction-contract/contracts/redaction.md), [007 branch-creation contract](../../007-verify-branch-creation/contracts/branch-creation.md), [008 report contract](../../008-report-template-redesign/contracts/report.md), and the 009 branch-creation ceiling (`1–30`). It amends 008's scope-visibility rule only for the new Advisories section and explicitly amends the [006 live contract](../../006-automated-live-e2e/contracts/live-e2e.md) sandbox-case ceiling and force-push restriction for two new opt-in cases. No new CLI flag, configuration key, output mode, gap type, notice text, or endpoint family is introduced.
+
+## Advisory Collection and Output
+
+- Collector result adds `advisories`, a list of records with `advisory_type` (`history_rewrite` or `rewritten_third_party_commits`), `path_with_namespace`, `branch` and positive integer `occurrence_count`. Records are deduplicated by `(advisory_type, path_with_namespace, branch)` and sorted ascending by `(path_with_namespace, branch, advisory_type)`. They never contain raw commit messages, author/committer email addresses, response payloads or secrets.
+- `history_rewrite` counts confirmed non-fast-forward rewrite push events for the key. `rewritten_third_party_commits` counts unique canonical full commit identifiers observed for that project and branch, not repeated sightings.
+- Advisories are strictly separate from coverage `gaps`: they never add a gap, change `complete` to `incomplete`, change exit 0 to 1, remove/alter commit rows, change dates/deduplication, or replace verified-zero wording. A 0-commit, 0-gap run with advisories stays complete with exit 0.
+- Terminal output and HTML both render a dedicated `Advisories` section only when at least one advisory exists; with zero advisories the section is absent from both. Both use the same per-entry line in result order: `ADVISORY [<advisory_type>] <path_with_namespace> @ <branch>: <occurrence_count>`. Terminal prints it under an `Advisories` heading; HTML renders an informational `<section class="advisory-section">` (visually distinct from the red incomplete `coverage-alert`) with a heading and one escaped/redacted list item per line.
+- 005 token-redaction applies before HTML escaping to advisory path, branch, type and rendered lines; terminal uses the existing protected streams. HTML literal escaping applies to all advisory text. The final report secret check and refusal behavior remain unchanged.
+- 008 scope amendment: the Advisories section may display affected `path_with_namespace`, `branch`, `advisory_type` and count even when that repository has zero included commit rows. It never displays `excludes`, the full discovered projects/branches list, or `author_emails` aliases; the former Scope section remains absent and other 008 rules remain intact. Raw HTML slot `report_advisories` is renderer-built, defaults empty and is not metadata-overridable.
+
+## GitLab Boundary and Reverse-Range Check
+
+- All added access continues to use the existing same-origin, read-only GET transport and commit-list endpoint family. `PRIVATE-TOKEN` stays header-only; redirects are not followed; no new endpoints, repository/branch scans, merge-request discovery, cross-origin targets or diffs without `--report` are added. Requests are sequential under the shared rolling limit of 3 starts per second with existing timeout, `Retry-After` and terminal-stop policy.
+- Trigger only for a qualifying push with distinct, valid, non-zero 40-hex `before`/`after` tips whose project is included with successful metadata, whose run probe succeeded (range API supported), whose forward `before..after` range succeeded, and when no terminal throttling stop has been triggered. Never check equal-tip pushes, branch deletions, branch creations, invalid/zero tips, excluded projects, failed metadata, failed/unsupported probes or failed forward ranges; a failed forward range records only its existing gap.
+- Request exactly one page: `GET /projects/{id}/repository/commits?ref_name=<after>..<before>&per_page=1`. The transport method used for this read validates origin, JSON decode and top-level list shape, applies the rate/retry/terminal gate and follows no continuation link. A valid non-empty list confirms a rewrite immediately. A valid empty list confirms fast-forward only when no usable continuation remains; an advertised or malformed continuation on an empty page fails closed. A non-list value, HTTP/transport error, decode error or continuation failure fails closed.
+- Cache outcomes per run in memory keyed by `(project_id, after, before)` (canonical full tips), including successes and failures. Cached entries start no request. A cached successful confirmation still increments that qualifying push event's branch advisory; a cached failure repeats the scoped gap and incomplete outcome.
+
+| Outcome | Required result |
+| --- | --- |
+| Valid non-empty JSON list | Confirmed non-fast-forward rewrite -> one `history_rewrite` occurrence for the path and branch; report complete unless another gap exists; exit 0. |
+| Valid fully paginated empty JSON list, no continuation | Fast-forward -> no advisory and no gap for this check. |
+| Reverse-read transport/HTTP/decode/non-list/continuation failure | Existing `push evidence / unverified push range` coverage gap scoped to affected push (`event_label`), safe description; incomplete report, exit 1; no rows from the reverse read. Cached failure reuses same gap without request. |
+| Terminal throttle during reverse read | Existing 004 latch/stop behavior; affected gap plus `request limit / terminal throttling stop`, no further request, incomplete report, preserved verified rows. |
+| Any skipped trigger condition | Zero reverse-range requests; only existing behavior/gaps apply. |
+
+- Retention: commits already verified and pushed earlier in the same reporting period remain in `commits` with their earliest qualifying push date after a later force-push rewrites the branch. Content-level deduplication is out of scope (011).
+
+## Rewritten Third-Party Commit Detection
+
+Inspected evidence is limited to valid commit entries in successfully verified `before..after` ranges and completely verified 1–30 branch-creation walks. A failed creation walk emits only existing `unverified branch creation`, zero commits and zero advisories from that event.
+
+| Commit situation | Required result |
+| --- | --- |
+| `author_email` matches accepted identities (case-insensitive) | Existing qualification, classification, inclusion and gap behavior unchanged; never a third-party-rewrite advisory merely because committer differs/matches. |
+| `author_email` does not match; `committer_email` is a string containing `@` whose stripped lowercase value matches accepted identities | Commit remains excluded; add canonical full commit identifier to the unique set for `(path_with_namespace, branch)`; one `rewritten_third_party_commits` advisory record for that key with count = unique identifiers; no gap; status unaffected. |
+| `author_email` does not match; committer missing, null, non-string, blank, no `@`, or non-matching | Skip advisory detection for that commit; no coverage gap and no advisory. |
+| Malformed `author_email` | Existing strict validation unchanged (range entry gap / failed creation gap); no advisory from malformed entry. |
+
+`committer_email` is never used to qualify a commit for report inclusion. Detection reads no additional API evidence and does not change existing `author_email` validation, classification, occurrences or dedup rules.
+
+## Live E2E Amendment (006)
+
+- The `live_e2e` sandbox group is amended from "no more than seven live cases" to **nine sandbox cases** (ten live cases including the single `live_e2e_readonly` case; twelve collected nodes in `tests/e2e/test_kuper_e2e.py` including the two existing offline cases). Default selection still deselects both live groups; `KUPER_RUN_LIVE_E2E=1` remains the exact independent opt-in; no live calls are part of default verification or delivery.
+- New 8th live case verifies force-push history-rewrite detection: create a fresh run-owned branch, push a base commit, then rewrite only that run-owned non-protected branch with an expected prior/result tip; confirm the force-push Activity event, run KUPer in the guarded subprocess, and assert a complete exit-0 report with the `history_rewrite` advisory for that path/branch and matching terminal/HTML output.
+- New 9th live case verifies rewritten third-party commit detection: advance a run-owned branch with a commit authored by a non-primary email and committed by the primary accepted identity via the existing identity overrides; assert the commit is excluded, the advisory appears in terminal and HTML, and the report remains complete (including verified-zero wording where no row qualifies).
+- Force-push safety amendment: force push is allowed only in the 8th case against a run-owned temporary branch inside the run namespace after confirming it is not default/protected/preexisting and its head equals the expected prior tip; use an explicit lease/expected tips, ledger `update_ref` intent with expected prior and result, and fresh-GET reconciliation. Any force option for another ref, missing/moved branch, default/protected/pre-existing ref, or uncoupled lease is rejected before write by harness guards and covered by offline regressions. Teardown and uncertainty rules from 006 remain unchanged.
+- `tests/e2e/test_live_harness_offline.py` selection matrix is updated to expect nine sandbox nodes, one read-only node, two offline nodes and twelve collected nodes overall, with no overlap. README, 006 contract/spec references and this feature's quickstart record the amendment and the separately authorized live gate.

@@ -1747,3 +1747,102 @@ def test_guarded_emission_context_tracks_stream_and_order_tails():
     context.record(out, "zz", None)
     assert context.tail_contexts(out) == []
     assert context.tail_contexts(err) == []
+
+
+def test_get_list_page_reads_single_page_without_following_continuation():
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: FakeResponse(
+            [{"id": 1}],
+            links={"next": {"url": "/api/v4/items?page=2"}},
+        ),
+    )
+
+    items = transport.get_list_page(
+        "/api/v4/items", params={"per_page": 1}, context="reverse range"
+    )
+
+    assert items == [{"id": 1}]
+    assert len(client.calls) == 1
+    call = client.calls[0]
+    assert call["url"] == "https://gitlab.example/api/v4/items"
+    assert call["params"] == {"per_page": 1}
+    assert call["headers"] == {"PRIVATE-TOKEN": "secret-token"}
+    assert call["allow_redirects"] is False
+
+
+def test_get_list_page_accepts_empty_without_continuation_and_rejects_continuation():
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: FakeResponse([]),
+    )
+    assert transport.get_list_page("/api/v4/items", context="reverse range") == []
+    assert len(client.calls) == 1
+
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: FakeResponse(
+            [],
+            headers={
+                "Link": '<https://gitlab.example/api/v4/items?page=2>; rel="next"'
+            },
+        ),
+    )
+    with pytest.raises(GitLabTransportError, match="continuation|pagination"):
+        transport.get_list_page("/api/v4/items", context="reverse range")
+    assert len(client.calls) == 1
+
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: FakeResponse(
+            [], links={"next": {"url": "/api/v4/items?page=2"}}
+        ),
+    )
+    with pytest.raises(GitLabTransportError, match="continuation|pagination"):
+        transport.get_list_page("/api/v4/items", context="reverse range")
+    assert len(client.calls) == 1
+
+
+def test_get_list_page_rejects_non_list_decode_redirect_and_delegates_retry():
+    clock = FakeClock()
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: FakeResponse({"id": 1}),
+    )
+    with pytest.raises(GitLabTransportError, match="expected a list"):
+        transport.get_list_page("/api/v4/items", context="reverse range")
+    assert len(client.calls) == 1
+
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: DecodeErrorResponse(),
+    )
+    with pytest.raises(GitLabTransportError) as exc:
+        transport.get_list_page("/api/v4/items", context="reverse range")
+    assert "secret-token" not in str(exc.value)
+    assert len(client.calls) == 1
+
+    transport, client = make_transport(
+        clock,
+        lambda url, params, calls: FakeResponse({"message": "moved"}, status_code=302),
+    )
+    with pytest.raises(GitLabTransportError, match="redirect"):
+        transport.get_list_page("/api/v4/items", context="reverse range")
+    assert len(client.calls) == 1
+
+    responses = [
+        FakeResponse(
+            {"message": "slow"}, status_code=429, headers={"Retry-After": "0"}
+        ),
+        FakeResponse([{"id": 1}]),
+    ]
+    transport, client = make_transport(
+        clock, lambda url, params, calls: responses.pop(0)
+    )
+    assert transport.get_list_page("/api/v4/items", context="reverse range") == [
+        {"id": 1}
+    ]
+    assert len(client.calls) == 2
+    assert all(call["allow_redirects"] is False for call in client.calls)

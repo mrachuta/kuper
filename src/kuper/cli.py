@@ -225,6 +225,23 @@ def _gap_lines(gaps):
     return lines
 
 
+def _advisory_lines(advisories):
+    ordered = sorted(
+        (item for item in (advisories or []) if isinstance(item, dict)),
+        key=lambda item: (
+            str(item.get("path_with_namespace", "")),
+            str(item.get("branch", "")),
+            str(item.get("advisory_type", "")),
+        ),
+    )
+    return [
+        f"ADVISORY [{item.get('advisory_type', 'unknown')}] "
+        f"{item.get('path_with_namespace', 'unknown')} @ "
+        f"{item.get('branch', 'unknown')}: {item.get('occurrence_count', 0)}"
+        for item in ordered
+    ]
+
+
 def _detail_summary(detail):
     return {
         "not_requested": "optional diffs not requested",
@@ -545,6 +562,8 @@ def _run(args, service, output, period, config):
         result = {}
     commits = result.get("commits", [])
     gaps = result.get("gaps", [])
+    advisories = result.get("advisories", [])
+    advisory_lines = _advisory_lines(advisories)
     status = result.get("status", "incomplete")
     period_info = result.get("period", {}) or {}
     display_period = _period_summary(period_info, period, end_label)
@@ -565,6 +584,10 @@ def _run(args, service, output, period, config):
     print(f"Coverage status: {display_status}")
     for line in _gap_lines(gaps):
         print(line)
+    if advisory_lines:
+        print("Advisories:")
+        for line in advisory_lines:
+            print(f"  {line}")
 
     if commits:
         output.print_console_output(commits, args.report)
@@ -601,6 +624,7 @@ def _run(args, service, output, period, config):
             "report_detail": _detail_summary(result.get("detail")),
             "report_zero": verified_zero,
             "report_gaps": "\n".join(_gap_lines(gaps)),
+            "report_advisory_lines": "\n".join(advisory_lines),
         }
         try:
             report_path = output.generate_report(

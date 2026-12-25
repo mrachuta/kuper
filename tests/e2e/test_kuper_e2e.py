@@ -2425,3 +2425,343 @@ def test_live_e2e_branch_creation_span_and_reference_fallback(sandbox_run, tmp_p
                 "expected exactly one cached detail read for the single referenced "
                 "merge request and none for non-referenced commits"
             )
+
+
+@pytest.mark.live_e2e
+def test_live_e2e_force_push_history_rewrite(sandbox_run, tmp_path):
+    run = sandbox_run
+    pid = run.auth.project_id
+    case_name = "force-push-rewrite"
+    repo = tmp_path / "repo-force-push-rewrite"
+    _init_repo(run, repo, SETUP_ALIAS, run.auth.setup_email)
+    author_date = (
+        run.started_at.date() - datetime.timedelta(days=10)
+    ).isoformat() + "T12:00:00+00:00"
+    committer_date = run.started_at.replace(microsecond=0).isoformat()
+
+    with h.SandboxCase(
+        case_name,
+        run_id=run.run_id,
+        project_id=pid,
+        backend=run.backend,
+        protected_refs=("refs/heads/main", "refs/heads/master"),
+    ) as case:
+        branch = case.branch_name("history")
+        base_tip = _commit_files(
+            repo,
+            run,
+            SETUP_ALIAS,
+            files={"history/base.txt": "base\n"},
+            message=f"[{run.run_id}] history base",
+            author_email=run.auth.setup_email,
+            committer_email=run.auth.setup_email,
+            committer_date=committer_date,
+        )
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            branch,
+            marker=case.marker("history-base"),
+        )
+        project = run.primary_api.get_project_by_id(pid)
+        project_path = (
+            project.get("path_with_namespace") if isinstance(project, dict) else None
+        )
+        if not isinstance(project_path, str) or not project_path:
+            raise h.LiveCheckError("sandbox project path is unavailable")
+        if project_path != run.auth.sandbox_path:
+            raise h.LiveCheckError("sandbox project path does not match authorization")
+
+        first_tip = _commit_files(
+            repo,
+            run,
+            PRIMARY_ALIAS,
+            files={"history/first.txt": "first\n"},
+            message=f"[{run.run_id}] first authored tip",
+            author_email=run.auth.primary_email,
+            author_date=author_date,
+            committer_email=run.auth.primary_email,
+            committer_date=committer_date,
+        )
+        _advance_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            branch,
+            prior_tip=base_tip,
+            marker=case.marker("history-first"),
+        )
+        first_events = _wait_for_branch_push(
+            run, branch, prior_tip=base_tip, new_tip=first_tip
+        )
+        first_event = first_events[0]
+
+        h.run_git_ssh(
+            repo,
+            run.run_id,
+            PRIMARY_ALIAS,
+            ["checkout", "-b", "rewritten-line", base_tip],
+        )
+        rewritten_tip = _commit_files(
+            repo,
+            run,
+            PRIMARY_ALIAS,
+            files={"history/rewritten.txt": "rewritten\n"},
+            message=f"[{run.run_id}] divergent rewritten tip",
+            author_email=run.auth.primary_email,
+            author_date=author_date,
+            committer_email=run.auth.primary_email,
+            committer_date=committer_date,
+        )
+        ref = f"refs/heads/{branch}"
+        h.validate_owned_branch_write(
+            ref,
+            run_id=run.run_id,
+            expected_tip=first_tip,
+            get_branch=lambda name: run.primary_api.get_branch(pid, name),
+            protected_refs=("refs/heads/main", "refs/heads/master"),
+        )
+        intent = case.ledger.record_intent(
+            "update_ref",
+            ref=ref,
+            expected_prior=first_tip,
+            expected_result=rewritten_tip,
+            marker=case.marker("history-rewrite"),
+        )
+
+        def submit_force() -> None:
+            h.configure_sandbox_remote(repo, PRIMARY_ALIAS)
+            h.force_push_owned_branch(
+                repo,
+                run.run_id,
+                PRIMARY_ALIAS,
+                branch,
+                expected_tip=first_tip,
+                timeout=90,
+            )
+
+        def confirm_force() -> str:
+            data = run.primary_api.get_branch(pid, branch)
+            return "confirmed" if _branch_head(data) == rewritten_tip else "unknown"
+
+        h.submit_once(
+            case.ledger,
+            intent,
+            submit_force,
+            confirm_force,
+            expected="confirmed",
+            timeout_s=120.0,
+            poll_interval_s=2.0,
+        )
+        case.ledger.claim_branch(
+            ref,
+            intent_id=intent.intent_id,
+            ownership_evidence=(f"force push confirmed {first_tip} to {rewritten_tip}"),
+            head=rewritten_tip,
+            marker=case.marker("history-rewrite"),
+        )
+        second_events = _wait_for_branch_push(
+            run, branch, prior_tip=first_tip, new_tip=rewritten_tip
+        )
+        rewrite_event = second_events[0]
+        if not FULL_SHA_RE.match(
+            run.primary_api.get_commit(pid, first_tip).get("id", "")
+        ):
+            raise h.LiveCheckError("previous tip evidence is unavailable after rewrite")
+
+        window = h.window_from_observed_timestamps(
+            [first_event["created_at"], rewrite_event["created_at"]],
+            now=run.started_at,
+        ).validate(now=run.started_at)
+        guarded = _invoke_kuper(
+            token=run.auth.primary_token,
+            window=window,
+            run_dir=tmp_path / "force-push-rewrite-run",
+            report=True,
+        )
+        tokens = [run.auth.primary_token, run.auth.setup_token]
+        summary = _checked_summary(guarded, tokens)
+        h.assert_verified_complete(summary)
+        if guarded.returncode != 0:
+            raise h.LiveCheckError("history-rewrite report must exit 0")
+        if not any(record.endpoint_kind == "events" for record in guarded.requests):
+            raise h.LiveCheckError("Activity was never requested by the collector")
+        if not any(
+            record.endpoint_kind == "commits"
+            and record.commit_range == f"{rewritten_tip}..{first_tip}"
+            for record in guarded.requests
+        ):
+            raise h.LiveCheckError(
+                "reverse-range rewrite evidence was not requested by the collector"
+            )
+        report_html = _check_report_artifact(
+            guarded, summary, tmp_path / "force-push-rewrite-run", window, tokens
+        )
+        first_rows = _rows_for_sha(summary.rows, first_tip)
+        if len(first_rows) != 1:
+            raise h.LiveCheckError(
+                "previously pushed commit must remain exactly once after rewrite"
+            )
+        expected_first_minute = h.event_utc_timestamp(first_event).strftime(
+            "%Y-%m-%d %H:%M"
+        )
+        if first_rows[0].date != expected_first_minute:
+            raise h.LiveCheckError(
+                "retained commit date must match the earliest qualifying push minute"
+            )
+        if len(_rows_for_sha(summary.rows, rewritten_tip)) != 1:
+            raise h.LiveCheckError(
+                "rewritten tip commit must appear exactly once in the report"
+            )
+        advisory_line = f"ADVISORY [history_rewrite] {project_path} @ {branch}: 1"
+        if advisory_line not in guarded.stdout:
+            raise h.LiveCheckError(
+                "terminal output is missing the expected history_rewrite advisory"
+            )
+        if (
+            advisory_line not in report_html
+            or 'class="advisory-section"' not in report_html
+        ):
+            raise h.LiveCheckError(
+                "HTML report is missing the expected history_rewrite advisory section"
+            )
+        if 'class="coverage-alert"' in report_html:
+            raise h.LiveCheckError(
+                "complete advisory report unexpectedly contains a coverage-gap alert"
+            )
+
+
+@pytest.mark.live_e2e
+def test_live_e2e_rewritten_third_party_commit(sandbox_run, tmp_path):
+    run = sandbox_run
+    pid = run.auth.project_id
+    case_name = "rewritten-third-party"
+    repo = tmp_path / "repo-rewritten-third-party"
+    _init_repo(run, repo, SETUP_ALIAS, run.auth.setup_email)
+    author_date = (
+        run.started_at.date() - datetime.timedelta(days=10)
+    ).isoformat() + "T12:00:00+00:00"
+    committer_date = run.started_at.replace(microsecond=0).isoformat()
+
+    with h.SandboxCase(
+        case_name,
+        run_id=run.run_id,
+        project_id=pid,
+        backend=run.backend,
+        protected_refs=("refs/heads/main", "refs/heads/master"),
+    ) as case:
+        branch = case.branch_name("third-party")
+        base_tip = _commit_files(
+            repo,
+            run,
+            SETUP_ALIAS,
+            files={"third-party/base.txt": "base\n"},
+            message=f"[{run.run_id}] third-party base",
+            author_email=run.auth.setup_email,
+            committer_email=run.auth.setup_email,
+            committer_date=committer_date,
+        )
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            branch,
+            marker=case.marker("third-party-base"),
+        )
+        project = run.primary_api.get_project_by_id(pid)
+        project_path = (
+            project.get("path_with_namespace") if isinstance(project, dict) else None
+        )
+        if not isinstance(project_path, str) or not project_path:
+            raise h.LiveCheckError("sandbox project path is unavailable")
+        if project_path != run.auth.sandbox_path:
+            raise h.LiveCheckError("sandbox project path does not match authorization")
+
+        rewritten_tip = _commit_files(
+            repo,
+            run,
+            PRIMARY_ALIAS,
+            files={"third-party/rewritten.txt": "rewritten\n"},
+            message=f"[{run.run_id}] third-party authored rewrite",
+            author_email=run.auth.setup_email,
+            author_date=author_date,
+            committer_email=run.auth.primary_email,
+            committer_date=committer_date,
+        )
+        _advance_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            branch,
+            prior_tip=base_tip,
+            marker=case.marker("third-party-rewrite"),
+        )
+        events = _wait_for_branch_push(
+            run, branch, prior_tip=base_tip, new_tip=rewritten_tip
+        )
+        push_event = events[0]
+        evidence = run.primary_api.get_commit(pid, rewritten_tip)
+        author_email = str(evidence.get("author_email") or "")
+        committer_email = str(evidence.get("committer_email") or "")
+        if (
+            author_email.lower() == run.auth.primary_email.lower()
+            or committer_email.lower() != run.auth.primary_email.lower()
+        ):
+            raise h.LiveCheckError(
+                "independent commit evidence does not show a rewritten third-party commit"
+            )
+
+        window = h.window_from_observed_timestamps(
+            [push_event["created_at"]], now=run.started_at
+        ).validate(now=run.started_at)
+        run_dir = tmp_path / "rewritten-third-party-run"
+        guarded = _invoke_kuper(
+            token=run.auth.primary_token,
+            window=window,
+            run_dir=run_dir,
+            aliases=(),
+            report=True,
+        )
+        tokens = [run.auth.primary_token, run.auth.setup_token]
+        summary = _checked_summary(guarded, tokens)
+        h.assert_verified_complete(summary)
+        if guarded.returncode != 0:
+            raise h.LiveCheckError("rewritten third-party report must exit 0")
+        if not any(record.endpoint_kind == "events" for record in guarded.requests):
+            raise h.LiveCheckError("Activity was never requested by the collector")
+        report_html = _check_report_artifact(guarded, summary, run_dir, window, tokens)
+        if _rows_for_sha(summary.rows, rewritten_tip):
+            raise h.LiveCheckError(
+                "rewritten third-party commit must never appear as a credited row"
+            )
+        advisory_line = (
+            "ADVISORY [rewritten_third_party_commits] " f"{project_path} @ {branch}: 1"
+        )
+        if advisory_line not in guarded.stdout:
+            raise h.LiveCheckError(
+                "terminal output is missing the rewritten_third_party_commits advisory"
+            )
+        if (
+            advisory_line not in report_html
+            or 'class="advisory-section"' not in report_html
+        ):
+            raise h.LiveCheckError(
+                "HTML report is missing the rewritten_third_party_commits advisory section"
+            )
+        if not summary.rows:
+            if not summary.verified_zero or EMPTY_RESULT_TEXT not in report_html:
+                raise h.LiveCheckError(
+                    "verified-zero rewritten third-party report lacks the zero-match message"
+                )
+        if (
+            'class="coverage-alert"' in report_html
+            and summary.coverage_status == "complete"
+        ):
+            raise h.LiveCheckError(
+                "complete rewritten third-party report contains a coverage-gap alert"
+            )

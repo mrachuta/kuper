@@ -320,14 +320,19 @@ def test_raw_html_slots_are_renderer_built_and_not_overridable(tmp_path):
         tmp_path,
         "<html><body><h1>{{ report_title }}</h1>"
         "{{ commits }}{{ report_controls }}{{ report_gaps_alert }}"
-        "{{ unknown_slot }}</body></html>",
+        "{{ report_advisories }}{{ unknown_slot }}</body></html>",
         commit_template="<article>{{ sha }} {{ commit_message }}</article>",
     )
     token = "raw-slot-token-2603"
     commit = _commit(message=f"safe {token} <b>x</b>", short_sha="sha-1")
     meta = {
         key: f"injected {token}"
-        for key in ("commits", "report_controls", "report_gaps_alert")
+        for key in (
+            "commits",
+            "report_controls",
+            "report_gaps_alert",
+            "report_advisories",
+        )
     }
     meta.update(
         {
@@ -356,6 +361,7 @@ def test_raw_html_slots_are_renderer_built_and_not_overridable(tmp_path):
     assert ">Collapse all<" in source
     assert "{{ unknown_slot }}" in source
     assert "coverage-alert" in source
+    assert 'class="advisory-section"' not in source
     assert "GAP [stage] scope: reason - &lt;b&gt;***&lt;/b&gt;" in source
 
 
@@ -945,3 +951,89 @@ def test_print_console_output_for_list_and_diff_modes(capsys):
     renderer.print_console_output(commits, fetch_diffs=True)
     rendered_output = capsys.readouterr().out
     assert "https://example/commit/1" in rendered_output
+
+
+def test_advisory_section_is_renderer_built_redacted_escaped_and_empty_omitted(
+    tmp_path,
+):
+    token = "advisory-report-token-2705"
+    templates = _templates(
+        tmp_path,
+        "<html><body><h1>{{ report_title }}</h1>"
+        "{{ report_advisories }}{{ commits }}</body></html>",
+        commit_template="<article>{{ sha }}</article>",
+    )
+    lines = (
+        f"ADVISORY [history_rewrite] team/<b>{token}</b> @ main: 2\n"
+        "ADVISORY [rewritten_third_party_commits] team/repo @ feature: 1"
+    )
+    report = KuperOutput(template_dir=templates).generate_report(
+        [],
+        f"Advisories {token}",
+        str(tmp_path / "advisory.html"),
+        report_meta={
+            "report_status": "complete",
+            "report_advisories": f"injected {token} <b>raw</b>",
+            "report_advisory_lines": lines,
+        },
+        secret=token,
+    )
+    source = report.read_text(encoding="utf-8")
+    rendered_text = "".join(render(source).text_parts)
+
+    assert "injected" not in source
+    assert token not in source
+    assert token not in rendered_text
+    assert "<b>" not in source
+    assert 'class="advisory-section"' in source
+    assert "<h2>Advisories</h2>" in source
+    assert "ADVISORY [history_rewrite] team/&lt;b&gt;***&lt;/b&gt; @ main: 2" in source
+    assert (
+        "ADVISORY [rewritten_third_party_commits] team/repo @ feature: 1"
+        in rendered_text
+    )
+    assert "coverage-alert" not in source
+
+    empty = KuperOutput(template_dir=templates).generate_report(
+        [],
+        "Empty Advisory Section",
+        str(tmp_path / "advisory-empty.html"),
+        report_meta={"report_status": "complete"},
+        secret=token,
+    )
+    empty_source = empty.read_text(encoding="utf-8")
+    assert 'class="advisory-section"' not in empty_source
+    assert "<h2>Advisories</h2>" not in empty_source
+    assert "{{" not in empty_source
+
+
+def test_packaged_template_advisory_section_is_distinct_and_omitted_empty(tmp_path):
+    source_template = (
+        Path(activity.__file__).resolve().parent / "templates" / "template.html"
+    ).read_text(encoding="utf-8")
+    assert "{{ report_advisories }}" in source_template
+    assert ".advisory-section" in source_template
+    assert "coverage-alert" in source_template
+
+    report = KuperOutput().generate_report(
+        [],
+        "Packaged Advisory",
+        str(tmp_path / "packaged-advisory.html"),
+        report_meta={
+            "report_status": "complete",
+            "report_advisory_lines": ("ADVISORY [history_rewrite] team/repo @ main: 2"),
+        },
+        secret="packaged-advisory-token-2706",
+    )
+    source = report.read_text(encoding="utf-8")
+    section = source.split('<section class="advisory-section"', 1)[1]
+    assert "Advisories" in section
+    assert "ADVISORY [history_rewrite] team/repo @ main: 2" in source
+    empty = KuperOutput().generate_report(
+        [],
+        "Empty Packaged Advisory",
+        str(tmp_path / "packaged-advisory-empty.html"),
+        report_meta={"report_status": "complete"},
+        secret="packaged-advisory-token-2706",
+    )
+    assert 'class="advisory-section"' not in empty.read_text(encoding="utf-8")

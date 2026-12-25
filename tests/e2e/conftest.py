@@ -66,11 +66,14 @@ def make_row(
     }
 
 
-def make_result(commits, status="complete", gaps=None, detail="not_requested"):
+def make_result(
+    commits, status="complete", gaps=None, detail="not_requested", advisories=None
+):
     return {
         "status": status,
         "commits": commits,
         "gaps": gaps or [],
+        "advisories": advisories or [],
         "detail": detail,
         "period": {
             "start": "2026-12-22",

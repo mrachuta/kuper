@@ -58,6 +58,53 @@ class KuperReportError(RuntimeError):
     """Raised when an HTML report cannot be generated safely."""
 
 
+class _AdvisoryLedger:
+    """Aggregate non-fatal advisory notices without touching coverage gaps."""
+
+    def __init__(self):
+        self._history_rewrites = {}
+        self._third_party_commits = {}
+
+    def record_history_rewrite(self, path_with_namespace, branch):
+        key = ("history_rewrite", str(path_with_namespace), str(branch))
+        self._history_rewrites[key] = self._history_rewrites.get(key, 0) + 1
+
+    def record_third_party_commit(self, path_with_namespace, branch, sha):
+        key = (str(path_with_namespace), str(branch))
+        self._third_party_commits.setdefault(key, set()).add(str(sha).lower())
+
+    def records(self):
+        records = []
+        for (advisory_type, path, branch), count in self._history_rewrites.items():
+            records.append(
+                {
+                    "advisory_type": advisory_type,
+                    "path_with_namespace": path,
+                    "branch": branch,
+                    "occurrence_count": count,
+                }
+            )
+        for (path, branch), shas in self._third_party_commits.items():
+            if not shas:
+                continue
+            records.append(
+                {
+                    "advisory_type": "rewritten_third_party_commits",
+                    "path_with_namespace": path,
+                    "branch": branch,
+                    "occurrence_count": len(shas),
+                }
+            )
+        records.sort(
+            key=lambda record: (
+                record["path_with_namespace"],
+                record["branch"],
+                record["advisory_type"],
+            )
+        )
+        return records
+
+
 def redact_secret_text(value, secret):
     """Replace occurrences of a configured credential in text output."""
     text = str(value)
@@ -1122,6 +1169,7 @@ class KuperService:
 
         gaps = []
         gap_keys = set()
+        advisories = _AdvisoryLedger()
 
         def add_gap(stage, scope, reason, description):
             key = (stage, scope, reason)
@@ -1345,6 +1393,7 @@ class KuperService:
         # avoids diff-producing compare responses when optional diffs are off.
         range_support = RANGE_CAPABILITY_UNCHECKED
         range_cache = {}
+        reverse_range_cache = {}
         classification_cache = {}
         merge_request_detail_cache = {}
 
@@ -1413,6 +1462,31 @@ class KuperService:
                 return range_cache[key]
             range_cache[key] = ("ok", entries)
             return range_cache[key]
+
+        def read_reverse_range(pid, after, before):
+            key = (pid, after, before)
+            if key in reverse_range_cache:
+                return reverse_range_cache[key]
+            try:
+                entries = transport.get_list_page(
+                    f"/api/v4/projects/{pid}/repository/commits",
+                    params={
+                        "ref_name": f"{after}..{before}",
+                        "per_page": 1,
+                    },
+                    context=(
+                        f"reverse push range {after[:8]}..{before[:8]} "
+                        f"in project {pid}"
+                    ),
+                )
+            except GitLabTransportError as error:
+                reverse_range_cache[key] = ("error", str(error))
+                return reverse_range_cache[key]
+            if entries:
+                reverse_range_cache[key] = ("rewrite", None)
+            else:
+                reverse_range_cache[key] = ("fast_forward", None)
+            return reverse_range_cache[key]
 
         def classify_commit(pid, sha):
             key = (pid, sha)
@@ -1581,6 +1655,13 @@ class KuperService:
                     break
                 author_email = entry.get("author_email").strip().lower()
                 if author_email not in allowed_emails:
+                    committer_email = entry.get("committer_email")
+                    if (
+                        isinstance(committer_email, str)
+                        and "@" in committer_email
+                        and committer_email.strip().lower() in allowed_emails
+                    ):
+                        advisories.record_third_party_commit(path, branch, sha)
                     continue
                 classification = classify_commit(pid, sha)
                 if classification["status"] != "ok":
@@ -1967,6 +2048,21 @@ class KuperService:
             record_valid_entries(pid, event_label, branch, push, valid_entries)
             if transport.terminal_error is not None:
                 break
+            reverse_state, reverse_detail = read_reverse_range(pid, after, before)
+            if reverse_state == "error":
+                add_gap(
+                    "push evidence",
+                    event_label,
+                    "unverified push range",
+                    "Could not verify whether this push rewrote history through "
+                    f"the reverse revision range ({reverse_detail}). Merge "
+                    "request membership is not treated as proof of push "
+                    "membership.",
+                )
+            elif reverse_state == "rewrite":
+                advisories.record_history_rewrite(path, branch)
+            if transport.terminal_error is not None:
+                break
 
         # 4. Deduplicate by full commit identifier across the instance.
         priority = {"target": 0, "ordinary": 1, "source": 2}
@@ -2066,6 +2162,7 @@ class KuperService:
             "status": status,
             "commits": rows,
             "gaps": gaps,
+            "advisories": advisories.records(),
             "detail": detail_state,
             "period": {
                 "start": period.start_date.isoformat(),
@@ -2230,6 +2327,7 @@ class KuperOutput:
             "report_instance": "",
             "report_detail": "",
             "report_zero": "",
+            "report_advisory_lines": "",
             "report_gaps": "",
         }
         meta.update(report_meta or {})
@@ -2265,6 +2363,25 @@ class KuperOutput:
                 + (f"    <ul>\n{gap_items}\n    </ul>\n" if gap_lines else "")
                 + "  </section>"
             )
+        advisory_lines = [
+            line.strip()
+            for line in str(meta.get("report_advisory_lines") or "").splitlines()
+            if line.strip()
+        ]
+        advisories_html = ""
+        if advisory_lines:
+            advisory_items = "\n".join(
+                "      <li>{}</li>".format(
+                    html.escape(redact_secret_text(line, secret), quote=True)
+                )
+                for line in advisory_lines
+            )
+            advisories_html = (
+                '  <section class="advisory-section" aria-label="Advisories">\n'
+                "    <h2>Advisories</h2>\n"
+                f"    <ul>\n{advisory_items}\n    </ul>\n"
+                "  </section>"
+            )
         values = {
             "report_title": html.escape(
                 redact_secret_text(report_title, secret), quote=True
@@ -2272,6 +2389,7 @@ class KuperOutput:
             "commits": "\n".join(blocks),
             "report_controls": controls_html,
             "report_gaps_alert": gaps_alert_html,
+            "report_advisories": advisories_html,
         }
         for key, value in meta.items():
             if key not in values:

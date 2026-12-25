@@ -60,6 +60,17 @@
     .coverage-alert h2 { margin: 0 0 .5rem; font-size: 1.1rem; color: #cf222e; }
     .coverage-alert ul { margin: 0; padding-left: 1.25rem; }
     .coverage-alert li { margin: .25rem 0; overflow-wrap: anywhere; }
+    .advisory-section {
+      background: #ddf4ff;
+      border: 1px solid #54aeff;
+      border-left: .4rem solid #0969da;
+      border-radius: .4rem;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.5rem;
+    }
+    .advisory-section h2 { margin: 0 0 .5rem; font-size: 1.1rem; color: #0969da; }
+    .advisory-section ul { margin: 0; padding-left: 1.25rem; }
+    .advisory-section li { margin: .25rem 0; overflow-wrap: anywhere; }
     .controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
     .controls button {
       font: inherit;
@@ -144,6 +155,7 @@
     <p class="verified-empty">{{ report_zero }}</p>
   </header>
   {{ report_gaps_alert }}
+  {{ report_advisories }}
   {{ report_controls }}
   <main class="report-body">
   {{ commits }}

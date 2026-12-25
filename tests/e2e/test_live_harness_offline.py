@@ -495,9 +495,9 @@ def test_selection_matrix_has_no_live_overlap(tmp_path):
     )
     assert sandbox.returncode == 0, sandbox.stdout + sandbox.stderr
     sandbox_nodes = _collected_nodes(sandbox.stdout)
-    assert len(sandbox_nodes) == 7
+    assert len(sandbox_nodes) == 9
     assert sandbox_nodes.isdisjoint(default_nodes | readonly_nodes)
-    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 10
+    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 12
 
 
 # --- T009/T010: opt-in guard skips before credentials, children, or sockets --
@@ -556,7 +556,7 @@ def test_live_markers_skip_without_opt_in_before_io(tmp_path):
         [str(site_dir), str(SRC_DIR)]
         + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
     )
-    for selector, expected in (("live_e2e_readonly", 1), ("live_e2e", 7)):
+    for selector, expected in (("live_e2e_readonly", 1), ("live_e2e", 9)):
         result = subprocess.run(
             [*command_base[:-1], "-m", selector, command_base[-1]],
             cwd=str(REPO_ROOT),
@@ -2584,3 +2584,96 @@ def test_guard_records_commit_scoped_merge_request_lookup_fields():
     assert record.endpoint_kind == "commit_merge_requests"
     assert record.project_id == 77
     assert record.commit == sha
+
+
+def test_force_push_args_accept_only_owned_branch_explicit_lease():
+    run_id = "run1"
+    ref = "refs/heads/kuper-e2e/run1/case-force"
+    tip = "a" * 40
+    valid = [
+        "push",
+        f"--force-with-lease={ref}:{tip}",
+        "origin",
+        f"{ref}:{ref}",
+    ]
+    assert (
+        h.validate_force_push_args(valid, run_id=run_id, ref=ref, expected_tip=tip)
+        == valid
+    )
+
+    rejected = [
+        ["push", "--force", "origin", f"{ref}:{ref}"],
+        ["push", "-f", "origin", f"{ref}:{ref}"],
+        ["push", "--force-if-includes", "origin", f"{ref}:{ref}"],
+        ["push", "--force-with-lease", "origin", f"{ref}:{ref}"],
+        ["push", "origin", f"+{ref}:{ref}"],
+        ["push", "origin", f"{ref}:{ref}"],
+        [
+            "push",
+            f"--force-with-lease={ref}:{'b' * 40}",
+            "origin",
+            f"{ref}:{ref}",
+        ],
+        [
+            "push",
+            f"--force-with-lease={ref}:{tip}",
+            "origin",
+            f"{ref}:refs/heads/main",
+        ],
+        [
+            "push",
+            f"--force-with-lease={ref}:{tip}",
+            "origin",
+            f"{ref}:{ref}",
+            f"{ref}:{ref}",
+        ],
+        [
+            "push",
+            f"--force-with-lease=refs/heads/main:{tip}",
+            "origin",
+            f"{ref}:{ref}",
+        ],
+        [
+            "push",
+            f"--force-with-lease={ref}:{'0' * 40}",
+            "origin",
+            f"{ref}:{ref}",
+        ],
+        [
+            "push",
+            f"--force-with-lease={ref}:abc",
+            "origin",
+            f"{ref}:{ref}",
+        ],
+        [
+            "push",
+            f"--force-with-lease={ref}:{tip}",
+            "origin",
+            f"refs/heads/main:{ref}",
+        ],
+        [
+            "push",
+            f"--force-with-lease={ref}:{tip}",
+            "origin",
+            "git@kuper-e2e-primary:mrachuta-public/kuper-e2e.git",
+        ],
+        [
+            "fetch",
+            f"--force-with-lease={ref}:{tip}",
+            "origin",
+            f"{ref}:{ref}",
+        ],
+    ]
+    for args in rejected:
+        with pytest.raises(h.AuthorizationError):
+            h.validate_force_push_args(args, run_id=run_id, ref=ref, expected_tip=tip)
+
+    other_ref = "refs/heads/kuper-e2e/run2/case-force"
+    with pytest.raises(h.AuthorizationError):
+        h.validate_force_push_args(
+            valid, run_id=run_id, ref=other_ref, expected_tip=tip
+        )
+    with pytest.raises(h.AuthorizationError):
+        h.validate_force_push_args(valid, run_id="run2", ref=ref, expected_tip=tip)
+    with pytest.raises(h.AuthorizationError):
+        h.validate_git_args(valid, run_id=run_id)

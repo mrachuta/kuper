@@ -463,9 +463,10 @@ def test_full_pipeline_reference_set_dedup_and_rate_windows_include_profile_page
     assert paths.count("/api/v4/user") == 1
     assert paths.count("/api/v4/events") == 2
     # Project 1 range-list calls: capability probe, throttled attempt, retry,
-    # and the second direct range. Project 2 has one direct range.
-    assert paths.count("/api/v4/projects/1/repository/commits") == 4
-    assert paths.count("/api/v4/projects/2/repository/commits") == 1
+    # the second direct range, and one bounded reverse-range read per pair.
+    # Project 2 has one direct range and one reverse-range read.
+    assert paths.count("/api/v4/projects/1/repository/commits") == 6
+    assert paths.count("/api/v4/projects/2/repository/commits") == 2
     assert (
         paths.count(f"/api/v4/projects/1/repository/commits/{original}/merge_requests")
         == 1
@@ -1331,8 +1332,13 @@ def test_full_pipeline_direct_range_not_merge_base_and_no_diffs_when_off():
         call["ref_name"]
         for call in gitlab.range_calls
         if call["ref_name"].partition("..")[0] != call["ref_name"].partition("..")[2]
+        and str(call.get("params", {}).get("per_page")) != "1"
     ]
     assert range_requests == [f"{A}..{sha('2')}"]
+    assert [call["ref_name"] for call in gitlab.reverse_range_calls] == [
+        f"{sha('2')}..{A}"
+    ]
+    assert all(call["params"]["per_page"] == 1 for call in gitlab.reverse_range_calls)
 
 
 def test_full_pipeline_mr_only_fallback_cannot_credit_unverified_push():
@@ -1425,7 +1431,8 @@ def test_full_pipeline_terminal_throttle_stops_requests_and_preserves_known_rows
         for gap in result["gaps"]
     )
     paths = gitlab.paths()
-    assert len(paths) == 6
+    assert len(paths) == 7
+    assert len(gitlab.reverse_range_calls) == 1
     assert paths[-1] == "/api/v4/projects/1/repository/commits"
     assert not any(path.endswith("/diff") for path in paths)
 
@@ -2012,3 +2019,277 @@ def test_cli_and_html_excluded_referenced_project_redirect_fails_closed(
         assert "No qualifying commits found within the verified scope." not in surface
     assert "Coverage status: incomplete" in out
     assert "Coverage status:</strong> incomplete" in html_report
+
+
+def test_advisories_match_between_terminal_and_html_and_remain_complete(
+    monkeypatch, tmp_path, capsys
+):
+    advisories = [
+        {
+            "advisory_type": "rewritten_third_party_commits",
+            "path_with_namespace": "team/zeta",
+            "branch": "main",
+            "occurrence_count": 3,
+        },
+        {
+            "advisory_type": "history_rewrite",
+            "path_with_namespace": "team/alpha",
+            "branch": "main",
+            "occurrence_count": 2,
+        },
+    ]
+    install_stub(
+        monkeypatch,
+        make_result([make_row()], advisories=advisories),
+    )
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Coverage status: complete" in out
+    assert "Coverage status:</strong> complete" in html_report
+    assert "Advisories:" in out
+    first = "ADVISORY [history_rewrite] team/alpha @ main: 2"
+    second = "ADVISORY [rewritten_third_party_commits] team/zeta @ main: 3"
+    assert first in out and second in out
+    assert out.index(first) < out.index(second)
+    assert html_report.count('class="advisory-section"') == 1
+    assert "<h2>Advisories</h2>" in html_report
+    assert html_report.index(first) < html_report.index(second)
+    assert 'class="coverage-alert"' not in html_report
+    assert "aaaaaaaa" in out and "aaaaaaaa" in html_report
+
+
+def test_verified_zero_with_advisory_is_complete_and_shows_advisory_section(
+    monkeypatch, tmp_path, capsys
+):
+    advisories = [
+        {
+            "advisory_type": "history_rewrite",
+            "path_with_namespace": "team/repo",
+            "branch": "main",
+            "occurrence_count": 2,
+        }
+    ]
+    install_stub(monkeypatch, make_result([], advisories=advisories))
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    line = "ADVISORY [history_rewrite] team/repo @ main: 2"
+    assert "Coverage status: complete" in out
+    assert "Coverage status:</strong> complete" in html_report
+    assert "No qualifying commits found within the verified scope." in out
+    assert "No qualifying commits found within the verified scope." in html_report
+    assert line in out and line in html_report
+    assert 'class="advisory-section"' in html_report
+    assert "<button" not in html_report
+    assert 'class="coverage-alert"' not in html_report
+
+
+def test_zero_advisory_section_is_omitted_from_both_outputs(
+    monkeypatch, tmp_path, capsys
+):
+    install_stub(monkeypatch, make_result([make_row()]))
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "Advisories:" not in surface
+        assert "ADVISORY [" not in surface
+        assert 'class="advisory-section"' not in surface
+
+
+def test_force_push_rewrite_complete_exit_zero_matches_terminal_and_html(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    b_tip = sha("b")
+    gitlab.events.append(
+        make_push_event(1, "main", A, b_tip, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    commit_one = sha("1")
+    gitlab.add_range(1, A, b_tip, [make_commit(commit_one)])
+    gitlab.add_reverse_range(1, after=b_tip, before=A, commits=[make_commit(sha("2"))])
+    result = run_collect(gitlab)
+    assert result["status"] == "complete"
+    assert result["advisories"][0]["advisory_type"] == "history_rewrite"
+    assert len(gitlab.reverse_range_calls) == 1
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    line = "ADVISORY [history_rewrite] team/repo @ main: 1"
+    for surface in (out, html_report):
+        assert line in surface
+        assert "Coverage status: complete" in surface or "complete" in surface
+    assert "Coverage status: complete" in out
+    assert "Coverage status:</strong> complete" in html_report
+    assert 'class="advisory-section"' in html_report
+    assert 'class="coverage-alert"' not in html_report
+
+
+def test_fast_forward_reverse_check_adds_no_advisory_to_cli_html(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    b_tip = sha("b")
+    gitlab.events.append(
+        make_push_event(1, "main", A, b_tip, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    commit_one = sha("1")
+    gitlab.add_range(1, A, b_tip, [make_commit(commit_one)])
+    result = run_collect(gitlab)
+    assert result["status"] == "complete"
+    assert result["advisories"] == []
+    assert len(gitlab.reverse_range_calls) == 1
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "Advisor" not in surface
+        assert "ADVISORY [" not in surface
+    assert "Coverage status: complete" in out
+
+
+def test_reverse_range_failure_cli_html_incomplete_exit_one_no_verified_zero(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    b_tip = sha("b")
+    gitlab.events.append(
+        make_push_event(1, "main", A, b_tip, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    commit_one = sha("1")
+    gitlab.add_range(1, A, b_tip, [make_commit(commit_one)])
+    gitlab.add_reverse_range(
+        1, after=b_tip, before=A, failure=(500, {"message": "not found"})
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+    assert exc.value.code == 1
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    gap_line = "GAP [push evidence] team/repo@main event 1: unverified push range"
+    for surface in (out, html_report):
+        assert gap_line in surface
+        assert "ADVISORY [" not in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+    assert "Coverage status: incomplete" in out
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert 'class="advisory-section"' not in html_report
+
+
+def test_advisory_scope_visibility_with_zero_rows_never_reintroduces_scope_lists(
+    monkeypatch, tmp_path, capsys
+):
+    advisories = [
+        {
+            "advisory_type": "rewritten_third_party_commits",
+            "path_with_namespace": "team/advisory-only",
+            "branch": "main",
+            "occurrence_count": 3,
+        }
+    ]
+    result = make_result([], advisories=advisories)
+    result["scope"].update(
+        {
+            "excludes": ["archive/old"],
+            "projects": ["team/advisory-only", "other/hidden-project"],
+            "pairs": ["team/advisory-only@main", "other/hidden-project@secret"],
+            "aliases": ["alias@work.example"],
+            "authors": ["dev@example.com", "alias@work.example"],
+        }
+    )
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    line = "ADVISORY [rewritten_third_party_commits] " "team/advisory-only @ main: 3"
+    assert line in out and line in html_report
+    assert 'class="advisory-section"' in html_report
+    assert "Coverage status:</strong> complete" in html_report
+    assert "No qualifying commits found within the verified scope." in html_report
+    assert "<button" not in html_report
+    assert "Scope:" not in html_report
+    assert "excludes" not in html_report.lower()
+    assert "archive/old" not in html_report
+    assert "other/hidden-project" not in html_report
+    assert "other/hidden-project@secret" not in html_report
+    assert "alias@work.example" not in html_report
+    assert "authors dev@example.com" not in html_report
+
+
+def test_advisory_markup_polish_text_and_credential_are_redacted_and_literal(
+    monkeypatch, tmp_path, capsys
+):
+    advisories = [
+        {
+            "advisory_type": "history_rewrite",
+            "path_with_namespace": f"team/{SECRET}<b>",
+            "branch": "gałąź",
+            "occurrence_count": 2,
+        }
+    ]
+    install_stub(monkeypatch, make_result([], advisories=advisories))
+    fixed_generation(monkeypatch, "2026-12-22")
+
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert SECRET not in out
+    assert SECRET not in html_report
+    assert "ADVISORY [history_rewrite] team/***<b> @ gałąź: 2" in out
+    assert "ADVISORY [history_rewrite] team/***&lt;b&gt; @ gałąź: 2" in html_report
+    assert "<b>" not in html_report
+    assert "gałąź" in out and "gałąź" in html_report
+    assert "No qualifying commits found within the verified scope." in out
+    assert "No qualifying commits found within the verified scope." in html_report
+
+
+def test_advisory_without_report_flag_creates_no_artifact_and_no_diff_requests(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    b_tip = sha("b")
+    gitlab.events.append(
+        make_push_event(1, "main", A, b_tip, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    commit_one = sha("1")
+    gitlab.add_range(1, A, b_tip, [make_commit(commit_one)])
+    gitlab.add_reverse_range(1, after=b_tip, before=A, commits=[make_commit(sha("2"))])
+    result = run_collect(gitlab, fetch_diffs=False)
+    assert result["advisories"][0]["advisory_type"] == "history_rewrite"
+    assert not any(path.endswith("/diff") for path in gitlab.paths())
+
+    install_stub(monkeypatch, result)
+    run_cli(monkeypatch, tmp_path)
+
+    out = capsys.readouterr().out
+    assert "ADVISORY [history_rewrite] team/repo @ main: 1" in out
+    assert html_reports(tmp_path) == []

@@ -20,9 +20,13 @@ def range_refs(gitlab):
     refs = []
     for call in gitlab.range_calls:
         before, _, after = call["ref_name"].partition("..")
-        if before != after:
+        if before != after and str(call.get("params", {}).get("per_page")) != "1":
             refs.append(call["ref_name"])
     return refs
+
+
+def reverse_refs(gitlab):
+    return [call["ref_name"] for call in gitlab.reverse_range_calls]
 
 
 def test_events_use_padded_window_but_exact_utc_period_filtering():
@@ -56,6 +60,7 @@ def test_events_use_padded_window_but_exact_utc_period_filtering():
     assert events_call["params"]["after"] == "2026-12-21"
     assert events_call["params"]["before"] == "2026-12-23"
     assert range_refs(gitlab) == [f"{A}..{sha('2')}", f"{A}..{sha('3')}"]
+    assert reverse_refs(gitlab) == [f"{sha('2')}..{A}", f"{sha('3')}..{A}"]
 
 
 def test_empty_page_with_next_link_is_followed():
@@ -104,6 +109,7 @@ def test_repeated_events_cache_exact_range_and_preserve_distinct_ranges():
     assert set(rows) == {sha("1"), sha("2")}
     assert rows[sha("1")]["date"] == "2026-12-22 10:00"
     assert len(range_refs(gitlab)) == 2
+    assert reverse_refs(gitlab) == [f"{sha('1')}..{A}", f"{sha('2')}..{sha('1')}"]
     assert result["scope"]["pairs"] == ["team/repo@main"]
 
 
@@ -148,6 +154,7 @@ def test_non_default_branch_discovery_ignores_unrelated_projects_and_default_sca
     assert "/api/v4/projects/99" not in paths
     assert "/api/v4/projects/2" not in paths
     assert range_refs(gitlab) == [f"{A}..{sha('1')}"]
+    assert reverse_refs(gitlab) == [f"{sha('1')}..{A}"]
     assert not any("/repository/compare" in path for path in paths)
 
 
@@ -383,7 +390,11 @@ def test_raw_and_refs_heads_branch_aliases_resolve_to_the_same_branch():
         call["ref_name"]
         for call in gitlab.range_calls
         if call["ref_name"].partition("..")[0] != call["ref_name"].partition("..")[2]
+        and str(call.get("params", {}).get("per_page")) != "1"
     ) == sorted([f"{A}..{sha('1')}", f"{sha('1')}..{sha('2')}"])
+    assert sorted(reverse_refs(gitlab)) == sorted(
+        [f"{sha('1')}..{A}", f"{sha('2')}..{sha('1')}"]
+    )
     assert all(call["pid"] == "1" for call in gitlab.range_calls)
 
 
@@ -760,3 +771,4 @@ def test_overflowing_timestamp_preserves_independently_verified_sibling():
     assert "/api/v4/projects/1" in gitlab.paths()
     assert len(range_refs(gitlab)) == 1
     assert range_refs(gitlab)[0] == f"{A}..{sha('1')}"
+    assert reverse_refs(gitlab) == [f"{sha('1')}..{A}"]
