@@ -517,7 +517,33 @@ def test_terminal_throttle_preserves_prior_rows_and_stops_all_later_requests():
     assert paths[-1] == "/api/v4/projects/2/repository/commits"
 
 
-def test_terminal_throttle_during_optional_diff_preserves_complete_coverage():
+def test_terminal_throttle_during_single_commit_optional_diff_preserves_complete_coverage():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    gitlab.events.append(
+        make_push_event(1, "main", A, B, "2026-12-22T09:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, A, B, [make_commit(sha("1"))])
+    gitlab.diffs[("1", sha("1"))] = FakeResponse(
+        {"message": "too many requests"}, status_code=429, headers={}
+    )
+
+    result = run_collect(gitlab, fetch_diffs=True)
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert [row["sha"] for row in result["commits"]] == [sha("1")]
+    assert all(row["detail"] == "unavailable" for row in result["commits"])
+    assert result["detail"] == "unavailable"
+    diff_urls = [path for path in gitlab.paths() if path.endswith("/diff")]
+    assert diff_urls == [f"/api/v4/projects/1/repository/commits/{sha('1')}/diff"]
+    assert not any(
+        gap["reason"] == "terminal throttling stop" for gap in result["gaps"]
+    )
+    assert gitlab.paths()[-1].endswith(f"/commits/{sha('1')}/diff")
+
+
+def test_multi_commit_terminal_throttle_during_dedup_stops_reads_and_fails_closed():
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
     gitlab.events.append(
@@ -530,17 +556,28 @@ def test_terminal_throttle_during_optional_diff_preserves_complete_coverage():
 
     result = run_collect(gitlab, fetch_diffs=True)
 
-    assert result["status"] == "complete"
-    assert result["gaps"] == []
-    assert [row["sha"] for row in result["commits"]] == [sha("1"), sha("2")]
-    assert all(row["detail"] == "unavailable" for row in result["commits"])
-    assert result["detail"] == "unavailable"
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert (
+        sum(
+            1
+            for gap in result["gaps"]
+            if gap["stage"] == "content deduplication"
+            and gap["reason"] == "unverified commit diff"
+        )
+        == 2
+    )
+    assert (
+        sum(
+            1
+            for gap in result["gaps"]
+            if gap["stage"] == "request limit"
+            and gap["reason"] == "terminal throttling stop"
+        )
+        == 1
+    )
     diff_urls = [path for path in gitlab.paths() if path.endswith("/diff")]
     assert diff_urls == [f"/api/v4/projects/1/repository/commits/{sha('1')}/diff"]
-    assert not any(
-        gap["reason"] == "terminal throttling stop" for gap in result["gaps"]
-    )
-    assert gitlab.paths()[-1].endswith(f"/commits/{sha('1')}/diff")
 
 
 def test_optional_diff_terminal_throttle_does_not_mask_existing_required_gap():
@@ -806,7 +843,10 @@ def test_probe_runs_once_and_exact_ranges_are_direct_for_compatible_instance():
         [f"{B}..{A}", f"{C}..{A}"]
     )
     assert not any("/repository/compare" in path for path in gitlab.paths())
-    assert not any(path.endswith("/diff") for path in gitlab.paths())
+    assert sorted(call["sha"] for call in gitlab.diff_calls) == sorted(
+        [sha("1"), sha("2")]
+    )
+    assert all(call["params"] == {"per_page": 100} for call in gitlab.diff_calls)
 
 
 def test_multipage_nonempty_probe_is_unsupported_once_and_no_actual_range_reads():

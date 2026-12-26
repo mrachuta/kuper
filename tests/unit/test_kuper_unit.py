@@ -630,3 +630,104 @@ def test_cli_omits_advisory_section_and_keeps_verified_zero_wording(
     assert "Advisories:" in output
     assert "ADVISORY [history_rewrite] team/repo @ main: 1" in output
     assert "No qualifying commits found within the verified scope." in output
+
+
+def test_cli_renders_new_dedup_advisory_types_in_deterministic_order(
+    monkeypatch, capsys, tmp_path
+):
+    advisories = [
+        {
+            "advisory_type": "non_comparable_diff",
+            "path_with_namespace": "team/zeta",
+            "branch": "main",
+            "occurrence_count": 4,
+        },
+        {
+            "advisory_type": "duplicate_content_merged",
+            "path_with_namespace": "team/alpha",
+            "branch": "main",
+            "occurrence_count": 2,
+        },
+        {
+            "advisory_type": "history_rewrite",
+            "path_with_namespace": "team/alpha",
+            "branch": "main",
+            "occurrence_count": 1,
+        },
+        {
+            "advisory_type": "duplicate_content_merged",
+            "path_with_namespace": "team/alpha",
+            "branch": "feature",
+            "occurrence_count": 3,
+        },
+    ]
+    start_date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    token = "new-advisory-token-1111"
+    result = _advisory_result(advisories, commits=[_row(start=start_date)])
+    install_cli_service(
+        monkeypatch,
+        result,
+        token=token,
+        config={"token": token, "excludes": [], "author_emails": []},
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper",
+            "--instance",
+            "https://gitlab.example",
+            "--start-date",
+            start_date,
+            "--end-date",
+            start_date,
+        ],
+    )
+    kuper_cli.main()
+    out = capsys.readouterr().out
+    lines = [
+        "ADVISORY [duplicate_content_merged] team/alpha @ feature: 3",
+        "ADVISORY [duplicate_content_merged] team/alpha @ main: 2",
+        "ADVISORY [history_rewrite] team/alpha @ main: 1",
+        "ADVISORY [non_comparable_diff] team/zeta @ main: 4",
+    ]
+    assert "Coverage status: complete" in out
+    assert "Advisories:" in out
+    positions = [out.index(line) for line in lines]
+    assert positions == sorted(positions)
+    assert token not in out
+
+
+def test_cli_verified_zero_preserves_wording_with_new_advisory_type(
+    monkeypatch, capsys, tmp_path
+):
+    start_date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    advisories = [
+        {
+            "advisory_type": "duplicate_content_merged",
+            "path_with_namespace": "team/repo",
+            "branch": "main",
+            "occurrence_count": 1,
+        }
+    ]
+    install_cli_service(monkeypatch, _advisory_result(advisories, commits=[]))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        kuper_cli.sys,
+        "argv",
+        [
+            "kuper",
+            "--instance",
+            "https://gitlab.example",
+            "--start-date",
+            start_date,
+            "--end-date",
+            start_date,
+        ],
+    )
+    kuper_cli.main()
+    out = capsys.readouterr().out
+    assert "Coverage status: complete" in out
+    assert "No qualifying commits found within the verified scope." in out
+    assert "ADVISORY [duplicate_content_merged] team/repo @ main: 1" in out

@@ -107,7 +107,9 @@ def test_configured_credential_embedded_in_collected_content_is_redacted_everywh
         ],
     )
 
-    kuper_cli.main()
+    with pytest.raises(SystemExit) as exc:
+        kuper_cli.main()
+    assert exc.value.code == 1
 
     captured = capsys.readouterr()
     reports = html_reports(tmp_path)
@@ -123,11 +125,12 @@ def test_configured_credential_embedded_in_collected_content_is_redacted_everywh
     assert "branch-***" in html_report
     assert "token=***" in html_report
     assert "+secret *** value" in html_report
-    assert "Second redacted row" in html_report
-    assert "Optional diff unavailable for this commit." in html_report
-    assert "Coverage status:</strong> complete" in html_report
-    assert "WARNING: Optional diff unavailable" in captured.err
-    assert "***" in captured.err
+    assert "Second redacted row" not in html_report
+    assert (
+        "GAP [content deduplication] team/***@branch-*** commit 22222222" in html_report
+    )
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert "Coverage status: incomplete" in captured.out
     assert "Report generated:" in captured.out
 
 

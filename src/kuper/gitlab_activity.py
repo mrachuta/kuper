@@ -16,6 +16,7 @@ from typing import NoReturn
 
 import yaml
 
+from .content_dedup import InvalidDiffPayload, classify_diff_payload
 from .gitlab_transport import (
     GitLabTransport,
     GitLabTransportError,
@@ -64,6 +65,8 @@ class _AdvisoryLedger:
     def __init__(self):
         self._history_rewrites = {}
         self._third_party_commits = {}
+        self._content_duplicates = {}
+        self._non_comparable_commits = {}
 
     def record_history_rewrite(self, path_with_namespace, branch):
         key = ("history_rewrite", str(path_with_namespace), str(branch))
@@ -72,6 +75,18 @@ class _AdvisoryLedger:
     def record_third_party_commit(self, path_with_namespace, branch, sha):
         key = (str(path_with_namespace), str(branch))
         self._third_party_commits.setdefault(key, set()).add(str(sha).lower())
+
+    def record_content_duplicate(self, path_with_namespace, branch, count):
+        if count <= 0:
+            return
+        key = (str(path_with_namespace), str(branch))
+        self._content_duplicates[key] = self._content_duplicates.get(key, 0) + int(
+            count
+        )
+
+    def record_non_comparable_commit(self, path_with_namespace, branch, sha):
+        key = (str(path_with_namespace), str(branch))
+        self._non_comparable_commits.setdefault(key, set()).add(str(sha).lower())
 
     def records(self):
         records = []
@@ -90,6 +105,28 @@ class _AdvisoryLedger:
             records.append(
                 {
                     "advisory_type": "rewritten_third_party_commits",
+                    "path_with_namespace": path,
+                    "branch": branch,
+                    "occurrence_count": len(shas),
+                }
+            )
+        for (path, branch), count in self._content_duplicates.items():
+            if count <= 0:
+                continue
+            records.append(
+                {
+                    "advisory_type": "duplicate_content_merged",
+                    "path_with_namespace": path,
+                    "branch": branch,
+                    "occurrence_count": count,
+                }
+            )
+        for (path, branch), shas in self._non_comparable_commits.items():
+            if not shas:
+                continue
+            records.append(
+                {
+                    "advisory_type": "non_comparable_diff",
                     "path_with_namespace": path,
                     "branch": branch,
                     "occurrence_count": len(shas),
@@ -2064,13 +2101,13 @@ class KuperService:
             if transport.terminal_error is not None:
                 break
 
-        # 4. Deduplicate by full commit identifier across the instance.
+        # 4. Deduplicate by exact full commit identifier across the instance.
         priority = {"target": 0, "ordinary": 1, "source": 2}
         by_sha = {}
         for occurrence in occurrences:
             by_sha.setdefault(occurrence["sha"], []).append(occurrence)
 
-        rows = []
+        provisional = []
         for sha, group in by_sha.items():
             earliest = min(item["timestamp"] for item in group)
             representative = min(
@@ -2081,9 +2118,10 @@ class KuperService:
                     item["branch"],
                     str(item["project_id"]),
                     item["web_url"],
+                    sha.lower(),
                 ),
             )
-            rows.append(
+            provisional.append(
                 {
                     "sha": sha,
                     "short_sha": representative["short_sha"],
@@ -2095,11 +2133,106 @@ class KuperService:
                     "url": representative["web_url"],
                     "message": representative["message"],
                     "diff": "",
-                    "detail": (DETAIL_NOT_REQUESTED if not fetch_diffs else "pending"),
+                    "detail": DETAIL_NOT_REQUESTED if not fetch_diffs else "pending",
                     "project_id": representative["project_id"],
+                    "_earliest": earliest,
+                    "_source": representative["source"],
                 }
             )
-        rows.sort(key=lambda row: (row["repo_name"], row["date"], row["sha"]))
+        provisional.sort(key=lambda row: (row["repo_name"], row["date"], row["sha"]))
+
+        diff_cache = {}
+
+        def public_row(record):
+            return {
+                key: value for key, value in record.items() if not key.startswith("_")
+            }
+
+        # 5. Content deduplication after qualification and exact-ID dedup.
+        if len(provisional) >= 2:
+            kept_rows = []
+            comparable_groups = {}
+
+            def record_dedup_gap(record, detail):
+                scope = (
+                    f"{record['repo_name']}@{record['branch']} "
+                    f"commit {record['sha'][:8]}"
+                )
+                add_gap(
+                    "content deduplication",
+                    scope,
+                    "unverified commit diff",
+                    "Could not verify commit content for deduplication "
+                    f"({detail}); the commit was omitted from this report.",
+                )
+
+            for record in provisional:
+                cache_key = (record["project_id"], record["sha"].lower())
+                if transport.terminal_error is not None:
+                    record_dedup_gap(
+                        record,
+                        "a terminal throttling stop ended request collection "
+                        "before the commit diff could be verified",
+                    )
+                    continue
+                if cache_key not in diff_cache:
+                    try:
+                        entries = transport.get_paginated(
+                            f"/api/v4/projects/{record['project_id']}/repository/"
+                            f"commits/{record['sha']}/diff",
+                            params={"per_page": 100},
+                            context=(
+                                f"diff for commit {record['sha']} in "
+                                f"{record['repo_name']}"
+                            ),
+                        )
+                    except GitLabTransportError as error:
+                        record_dedup_gap(record, str(error))
+                        continue
+                    diff_cache[cache_key] = entries
+                entries = diff_cache[cache_key]
+                try:
+                    classification = classify_diff_payload(entries)
+                except InvalidDiffPayload as error:
+                    record_dedup_gap(record, str(error))
+                    continue
+                if classification.comparable:
+                    comparable_groups.setdefault(classification.fingerprint, []).append(
+                        record
+                    )
+                else:
+                    if classification.advisory_eligible:
+                        advisories.record_non_comparable_commit(
+                            record["repo_name"], record["branch"], record["sha"]
+                        )
+                    kept_rows.append(record)
+
+            rows = [public_row(record) for record in kept_rows]
+            for group in comparable_groups.values():
+                representative = min(
+                    group,
+                    key=lambda item: (
+                        priority.get(item["_source"], 1),
+                        item["repo_name"].lower(),
+                        item["branch"],
+                        str(item["project_id"]),
+                        item["url"],
+                        item["sha"].lower(),
+                    ),
+                )
+                earliest = min(item["_earliest"] for item in group)
+                row = public_row(representative)
+                row["date"] = earliest.astimezone(datetime.timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M"
+                )
+                if len(group) > 1:
+                    advisories.record_content_duplicate(
+                        row["repo_name"], row["branch"], len(group) - 1
+                    )
+                rows.append(row)
+            rows.sort(key=lambda row: (row["repo_name"], row["date"], row["sha"]))
+        else:
+            rows = [public_row(record) for record in provisional]
 
         if transport.terminal_error is not None:
             add_gap(
@@ -2113,11 +2246,16 @@ class KuperService:
 
         status = STATUS_INCOMPLETE if gaps else STATUS_COMPLETE
 
-        # 5. Optional details strictly after commit coverage is determined.
+        # 6. Optional details strictly after commit coverage is determined.
         detail_state = DETAIL_NOT_REQUESTED
         if fetch_diffs:
             detail_state = DETAIL_AVAILABLE
             for index, row in enumerate(rows):
+                cache_key = (row["project_id"], row["sha"].lower())
+                if cache_key in diff_cache:
+                    row["diff"] = format_diff(diff_cache[cache_key])
+                    row["detail"] = DETAIL_AVAILABLE
+                    continue
                 if transport.terminal_error is not None:
                     for remaining in rows[index:]:
                         remaining["diff"] = ""
@@ -2133,6 +2271,7 @@ class KuperService:
                             f"diff for commit {row['sha']} in " f"{row['repo_name']}"
                         ),
                     )
+                    diff_cache[cache_key] = diff_entries
                     row["diff"] = format_diff(diff_entries)
                     row["detail"] = DETAIL_AVAILABLE
                 except GitLabTransportError as error:

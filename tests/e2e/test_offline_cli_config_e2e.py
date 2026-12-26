@@ -688,7 +688,7 @@ def test_cli_profile_decode_or_shape_failure_is_fatal_without_artifact(
         assert "invalid JSON response" not in combined
 
 
-def test_cli_optional_nonterminal_decode_failure_allows_later_verified_details(
+def test_multi_commit_dedup_decode_failure_omits_commit_and_keeps_verified_detail(
     monkeypatch, tmp_path, capsys
 ):
     token = "dummy-optional-token-6003"
@@ -706,8 +706,8 @@ def test_cli_optional_nonterminal_decode_failure_allows_later_verified_details(
         A,
         sha("3"),
         [
-            make_commit(first_sha, message="Optional failure commit"),
-            make_commit(second_sha, message="Optional success commit"),
+            make_commit(first_sha, message="Dedup failure commit"),
+            make_commit(second_sha, message="Dedup success commit"),
         ],
     )
     detail = f"decoder {token} parser excerpt <script>alert(1)</script>"
@@ -723,13 +723,18 @@ def test_cli_optional_nonterminal_decode_failure_allows_later_verified_details(
     write_config_file(tmp_path / "config.yaml", token)
     install_real_config_cli(monkeypatch, tmp_path, clock, gitlab)
 
-    invoke_config_cli(monkeypatch, "--report")
+    with pytest.raises(SystemExit) as exc:
+        invoke_config_cli(monkeypatch, "--report")
+    assert exc.value.code == 1
 
     captured = capsys.readouterr()
     combined = captured.out + captured.err
-    assert "Coverage status: complete" in combined
-    assert "GAP [" not in combined
-    assert "WARNING: Optional diff unavailable" in captured.err
+    assert "Coverage status: incomplete" in combined
+    assert (
+        f"GAP [content deduplication] team/repo@main commit {first_sha[:8]}: "
+        "unverified commit diff"
+    ) in combined
+    assert "WARNING: Optional diff unavailable" not in captured.err
     assert token not in combined
     assert "parser excerpt" not in combined
     assert "<script>alert(1)</script>" not in combined
@@ -741,13 +746,15 @@ def test_cli_optional_nonterminal_decode_failure_allows_later_verified_details(
     reports = html_reports(tmp_path)
     assert len(reports) == 1
     html_report = reports[0].read_text(encoding="utf-8")
-    assert "Coverage status:</strong> complete" in html_report
-    assert "GAP [" not in html_report
-    assert "Optional failure commit" in html_report
-    assert "Optional success commit" in html_report
-    assert "Optional diff unavailable for this commit." in html_report
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert (
+        "GAP [content deduplication] team/repo@main commit " + first_sha[:8]
+        in html_report
+    )
+    assert "Dedup failure commit" not in html_report
+    assert "Dedup success commit" in html_report
     assert "+second-detail" in html_report
-    assert "optional diffs unavailable" in html_report
+    assert "Optional diff unavailable for this commit." not in html_report
     assert token not in html_report
     assert "parser excerpt" not in html_report
     assert "<script>alert(1)</script>" not in html_report

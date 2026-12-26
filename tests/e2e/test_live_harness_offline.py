@@ -495,9 +495,9 @@ def test_selection_matrix_has_no_live_overlap(tmp_path):
     )
     assert sandbox.returncode == 0, sandbox.stdout + sandbox.stderr
     sandbox_nodes = _collected_nodes(sandbox.stdout)
-    assert len(sandbox_nodes) == 9
+    assert len(sandbox_nodes) == 11
     assert sandbox_nodes.isdisjoint(default_nodes | readonly_nodes)
-    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 12
+    assert len(default_nodes | readonly_nodes | sandbox_nodes) == 14
 
 
 # --- T009/T010: opt-in guard skips before credentials, children, or sockets --
@@ -556,7 +556,7 @@ def test_live_markers_skip_without_opt_in_before_io(tmp_path):
         [str(site_dir), str(SRC_DIR)]
         + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
     )
-    for selector, expected in (("live_e2e_readonly", 1), ("live_e2e", 9)):
+    for selector, expected in (("live_e2e_readonly", 1), ("live_e2e", 11)):
         result = subprocess.run(
             [*command_base[:-1], "-m", selector, command_base[-1]],
             cwd=str(REPO_ROOT),

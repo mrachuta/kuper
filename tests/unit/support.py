@@ -255,6 +255,8 @@ class FakeGitLab:
         self.reverse_range_calls = []
         self.unsupported_range = False
         self.diffs = {}
+        self.diff_sequences = {}
+        self.diff_calls = []
         self.commits = {}
         self.commit_reads = []
         self.sequences = {}
@@ -317,6 +319,9 @@ class FakeGitLab:
 
     def add_diff(self, pid, sha, entries):
         self.diffs[(str(pid), sha)] = entries
+
+    def add_diff_sequence(self, pid, sha, responses):
+        self.diff_sequences[(str(pid), sha)] = list(responses)
 
     def add_commit(self, pid, sha, value):
         self.commits[(str(pid), str(sha).lower())] = value
@@ -442,19 +447,30 @@ class FakeGitLab:
             r"^/api/v4/projects/(\d+)/repository/commits/([^/]+)/diff$", path
         )
         if match:
-            key = (match.group(1), match.group(2))
+            pid, sha = match.group(1), match.group(2)
+            recorded_params = params
+            if not recorded_params:
+                parsed_query = parse_qs(urlparse(url).query)
+                if parsed_query:
+                    recorded_params = {
+                        key: values[0] for key, values in parsed_query.items()
+                    }
+            self.diff_calls.append(
+                {
+                    "pid": pid,
+                    "sha": sha,
+                    "params": recorded_params,
+                }
+            )
+            key = (pid, sha)
+            if key in self.diff_sequences:
+                sequence = self.diff_sequences[key]
+                if not sequence:
+                    raise AssertionError(f"Exhausted diff responses for {key}")
+                return self._resolve(sequence.pop(0), params)
             if key in self.diffs:
                 return self._resolve(self.diffs[key], params)
-            return FakeResponse(
-                [
-                    {
-                        "old_path": "a.py",
-                        "new_path": "a.py",
-                        "diff": "+a",
-                        "new_file": False,
-                    }
-                ]
-            )
+            return FakeResponse([])
         match = re.match(r"^/api/v4/projects/(\d+)/repository/commits/([^/]+)$", path)
         if match:
             pid, sha = match.group(1), match.group(2)

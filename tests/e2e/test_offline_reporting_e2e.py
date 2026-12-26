@@ -45,6 +45,28 @@ from kuper.gitlab_activity import (
 from kuper.gitlab_transport import GitLabTransport, GitLabTransportError
 
 
+def content_diff_entry(
+    diff,
+    old_path="a.py",
+    new_path="a.py",
+    new_file=False,
+    deleted_file=False,
+    renamed_file=False,
+    a_mode="100644",
+    b_mode="100644",
+):
+    return {
+        "old_path": old_path,
+        "new_path": new_path,
+        "new_file": new_file,
+        "deleted_file": deleted_file,
+        "renamed_file": renamed_file,
+        "a_mode": a_mode,
+        "b_mode": b_mode,
+        "diff": diff,
+    }
+
+
 def test_complete_report_matches_between_terminal_and_html_without_credentials(
     monkeypatch, tmp_path, capsys
 ):
@@ -2061,6 +2083,76 @@ def test_advisories_match_between_terminal_and_html_and_remain_complete(
     assert "aaaaaaaa" in out and "aaaaaaaa" in html_report
 
 
+def test_content_duplicate_collapse_matches_terminal_and_html_without_changing_status(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    base = "a" * 40
+    first = "1" * 40
+    second = "2" * 40
+    gitlab.events.append(
+        make_push_event(1, "main", base, first, "2026-12-22T08:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", first, second, "2026-12-22T09:00:00Z", event_id=2)
+    )
+    gitlab.add_range(1, base, first, [make_commit(first, message="Original content")])
+    gitlab.add_range(1, first, second, [make_commit(second, message="Rebased copy")])
+    gitlab.add_diff(
+        1,
+        first,
+        [
+            {
+                "old_path": "a.py",
+                "new_path": "a.py",
+                "a_mode": "100644",
+                "b_mode": "100644",
+                "diff": "@@ -1 +1 @@\n-old\n+new\n",
+                "new_file": False,
+                "deleted_file": False,
+                "renamed_file": False,
+            }
+        ],
+    )
+    gitlab.add_diff(
+        1,
+        second,
+        [
+            {
+                "old_path": "a.py",
+                "new_path": "a.py",
+                "a_mode": "100644",
+                "b_mode": "100644",
+                "diff": "@@ -20 +30 @@\r\n-old\r\n+new\r\n",
+                "new_file": False,
+                "deleted_file": False,
+                "renamed_file": False,
+            }
+        ],
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "complete"
+    assert len(result["commits"]) == 1
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    line = "ADVISORY [duplicate_content_merged] team/repo @ main: 1"
+    assert "Coverage status: complete" in out
+    assert "Coverage status:</strong> complete" in html_report
+    assert line in out and line in html_report
+    assert html_report.count('<article class="commit">') == 1
+    assert "Original content" in html_report
+    assert "11111111" in out and "11111111" in html_report
+    assert "Rebased copy" not in html_report
+    assert "https://gitlab.example/team/repo/-/commit/" + second not in out
+    assert "https://gitlab.example/team/repo/-/commit/" + second not in html_report
+
+
 def test_verified_zero_with_advisory_is_complete_and_shows_advisory_section(
     monkeypatch, tmp_path, capsys
 ):
@@ -2293,3 +2385,393 @@ def test_advisory_without_report_flag_creates_no_artifact_and_no_diff_requests(
     out = capsys.readouterr().out
     assert "ADVISORY [history_rewrite] team/repo @ main: 1" in out
     assert html_reports(tmp_path) == []
+
+
+def test_non_comparable_diff_advisory_matches_terminal_and_html_and_stays_complete(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    base = "a" * 40
+    first = "1" * 40
+    second = "2" * 40
+    gitlab.events.append(
+        make_push_event(1, "main", base, first, "2026-12-22T08:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", first, second, "2026-12-22T09:00:00Z", event_id=2)
+    )
+    gitlab.add_range(1, base, first, [make_commit(first)])
+    gitlab.add_range(1, first, second, [make_commit(second)])
+    gitlab.add_diff(
+        1,
+        first,
+        [
+            {
+                "old_path": "image.png",
+                "new_path": "image.png",
+                "diff": "Binary files a/image.png and b/image.png differ\n",
+                "new_file": False,
+                "deleted_file": False,
+                "renamed_file": False,
+            }
+        ],
+    )
+    gitlab.add_diff(
+        1,
+        second,
+        [
+            {
+                "old_path": "large.bin",
+                "new_path": "large.bin",
+                "diff": "",
+                "too_large": True,
+                "new_file": False,
+                "deleted_file": False,
+                "renamed_file": False,
+            }
+        ],
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert len(result["commits"]) == 2
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    line = "ADVISORY [non_comparable_diff] team/repo @ main: 2"
+    assert "Coverage status: complete" in out
+    assert "Coverage status:</strong> complete" in html_report
+    assert line in out and line in html_report
+    assert 'class="coverage-alert"' not in html_report
+    assert "GAP [" not in out and "GAP [" not in html_report
+
+
+def test_empty_diff_list_commits_emit_no_advisory_section(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    base = "a" * 40
+    first = "1" * 40
+    second = "2" * 40
+    gitlab.events.append(
+        make_push_event(1, "main", base, first, "2026-12-22T08:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", first, second, "2026-12-22T09:00:00Z", event_id=2)
+    )
+    gitlab.add_range(1, base, first, [make_commit(first)])
+    gitlab.add_range(1, first, second, [make_commit(second)])
+    result = run_collect(gitlab)
+    assert result["status"] == "complete"
+    assert len(result["commits"]) == 2
+    assert result["advisories"] == []
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "Advisories:" not in surface
+        assert "ADVISORY [" not in surface
+        assert 'class="advisory-section"' not in surface
+
+
+def test_dedup_diff_failure_exits_incomplete_with_scoped_gap_and_no_verified_zero(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    base = "a" * 40
+    first = "1" * 40
+    second = "2" * 40
+    gitlab.events.append(
+        make_push_event(1, "main", base, first, "2026-12-22T08:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", first, second, "2026-12-22T09:00:00Z", event_id=2)
+    )
+    gitlab.add_range(1, base, first, [make_commit(first)])
+    gitlab.add_range(1, first, second, [make_commit(second)])
+    gitlab.add_diff(1, first, FakeResponse({"message": "boom"}, status_code=500))
+    gitlab.add_diff(
+        1,
+        second,
+        [
+            {
+                "old_path": "a.py",
+                "new_path": "a.py",
+                "diff": "@@ -1 +1 @@\n+kept\n",
+                "new_file": False,
+            }
+        ],
+    )
+    result = run_collect(gitlab)
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [second]
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, "--report")
+    assert exc.value.code == 1
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    gap_line = (
+        "GAP [content deduplication] team/repo@main commit 11111111: "
+        "unverified commit diff"
+    )
+    for surface in (out, html_report):
+        assert "Coverage status: incomplete" in surface or "incomplete" in surface
+        assert gap_line in surface
+        assert "No qualifying commits found within the verified scope." not in surface
+        assert "https://gitlab.example/team/repo/-/commit/" + first not in surface
+    assert "Coverage status: incomplete" in out
+    assert "Coverage status:</strong> incomplete" in html_report
+    assert html_report.count('<article class="commit">') == 1
+    assert "22222222" in out and "22222222" in html_report
+    assert 'class="coverage-alert"' in html_report
+
+
+def test_report_merged_row_detail_reuses_cached_dedup_payload_without_extra_requests(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    base = "a" * 40
+    first = "1" * 40
+    second = "2" * 40
+    gitlab.events.append(
+        make_push_event(1, "main", base, first, "2026-12-22T08:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(1, "main", first, second, "2026-12-22T09:00:00Z", event_id=2)
+    )
+    gitlab.add_range(1, base, first, [make_commit(first, message="First copy")])
+    gitlab.add_range(1, first, second, [make_commit(second, message="Second copy")])
+    gitlab.add_diff(
+        1,
+        first,
+        [dict(content_diff_entry("@@ -1 +1 @@\n+same\n"), old_path="a.py")],
+    )
+    gitlab.add_diff(
+        1,
+        second,
+        [dict(content_diff_entry("@@ -10 +20 @@\n+same\n"), old_path="a.py")],
+    )
+    result = run_collect(gitlab, fetch_diffs=True)
+    assert len(result["commits"]) == 1
+    assert [call["sha"] for call in gitlab.diff_calls] == [first, second]
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Coverage status: complete" in out
+    assert "ADVISORY [duplicate_content_merged] team/repo @ main: 1" in html_report
+    assert "&lt;diff&gt;" not in html_report
+    assert "@@ -1 +1 @@" in html_report
+    assert "@@ -10 +20 @@" not in html_report
+    assert [call["sha"] for call in gitlab.diff_calls] == [first, second]
+
+
+def test_single_commit_report_run_skips_dedup_diff_and_fetches_optional_detail_once(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    base = "a" * 40
+    only = "1" * 40
+    gitlab.events.append(
+        make_push_event(1, "main", base, only, "2026-12-22T08:00:00Z", event_id=1)
+    )
+    gitlab.add_range(1, base, only, [make_commit(only, message="Only commit")])
+    gitlab.add_diff(
+        1,
+        only,
+        [dict(content_diff_entry("@@ -1 +1 @@\n+detail line\n"), old_path="a.py")],
+    )
+    result = run_collect(gitlab, fetch_diffs=True)
+    assert result["status"] == "complete"
+    assert [call["sha"] for call in gitlab.diff_calls] == [only]
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    assert "Coverage status: complete" in out
+    assert "detail line" in html_report
+    assert [call["sha"] for call in gitlab.diff_calls] == [only]
+
+
+def test_excluded_project_makes_zero_diffs_and_emits_no_advisory_in_cli_output(
+    monkeypatch, tmp_path, capsys
+):
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/excluded")
+    gitlab.add_project(2, "team/included")
+    excluded = "1" * 40
+    first = "2" * 40
+    second = "3" * 40
+    gitlab.events.append(
+        make_push_event(
+            1, "main", "a" * 40, excluded, "2026-12-22T07:00:00Z", event_id=1
+        )
+    )
+    gitlab.events.append(
+        make_push_event(2, "main", "a" * 40, first, "2026-12-22T08:00:00Z", event_id=2)
+    )
+    gitlab.events.append(
+        make_push_event(2, "main", first, second, "2026-12-22T09:00:00Z", event_id=3)
+    )
+    gitlab.add_range(1, "a" * 40, excluded, [make_commit(excluded)])
+    gitlab.add_range(2, "a" * 40, first, [make_commit(first)])
+    gitlab.add_range(2, first, second, [make_commit(second)])
+    payload = [dict(content_diff_entry("@@ -1 +1 @@\n+same\n"), old_path="a.py")]
+    for commit in (excluded, first, second):
+        gitlab.add_diff(1 if commit == excluded else 2, commit, payload)
+    result = run_collect(gitlab, excludes=["team/excluded"])
+    assert result["status"] == "complete"
+    assert all(call["pid"] == "2" for call in gitlab.diff_calls)
+    assert not any("/projects/1/" in path for path in gitlab.paths())
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    for surface in (out, html_report):
+        assert "ADVISORY [duplicate_content_merged] team/excluded" not in surface
+    assert "team/excluded" not in html_report
+    assert "team/excluded" not in out or "Skipping repository 'team/excluded'" in out
+    assert "ADVISORY [duplicate_content_merged] team/included @ main: 1" in out
+
+
+def test_dedup_advisories_parity_privacy_scope_silence_and_readonly_request_boundary(
+    monkeypatch, tmp_path, capsys
+):
+    clock = FakeClock()
+    gitlab = FakeGitLab(clock)
+    gitlab.add_project(1, "team/excluded")
+    gitlab.add_project(2, "team/alpha")
+    gitlab.add_project(3, "team/zeta")
+    excluded = "a" * 38 + "01"
+    dup_a = "b" * 38 + "01"
+    dup_b = "b" * 38 + "02"
+    noncomp = "c" * 38 + "01"
+    gitlab.events.append(
+        make_push_event(1, "main", A, excluded, "2026-12-22T07:00:00Z", event_id=1)
+    )
+    gitlab.events.append(
+        make_push_event(2, "main", A, dup_a, "2026-12-22T08:00:00Z", event_id=2)
+    )
+    gitlab.events.append(
+        make_push_event(2, "main", dup_a, dup_b, "2026-12-22T09:00:00Z", event_id=3)
+    )
+    gitlab.events.append(
+        make_push_event(3, "main", A, noncomp, "2026-12-22T10:00:00Z", event_id=4)
+    )
+    gitlab.add_range(1, A, excluded, [make_commit(excluded, message="excluded row")])
+    gitlab.add_range(
+        2,
+        A,
+        dup_a,
+        [make_commit(dup_a, short_id="dup00001", message="Kept duplicate row")],
+    )
+    gitlab.add_range(
+        2,
+        dup_a,
+        dup_b,
+        [make_commit(dup_b, short_id="dup00002", message="Suppressed duplicate row")],
+    )
+    gitlab.add_range(
+        3,
+        A,
+        noncomp,
+        [make_commit(noncomp, short_id="non00001", message="Binary row")],
+    )
+    same_payload = [dict(content_diff_entry("@@ -1 +1 @@\n+same\n"), old_path="x.py")]
+    gitlab.add_diff(1, excluded, same_payload)
+    gitlab.add_diff(2, dup_a, same_payload)
+    gitlab.add_diff(
+        2,
+        dup_b,
+        [dict(content_diff_entry("@@ -5 +9 @@\n+same\n"), old_path="x.py")],
+    )
+    gitlab.add_diff(
+        3,
+        noncomp,
+        [
+            dict(
+                content_diff_entry("Binary files a/a.bin and b/a.bin differ\n"),
+                old_path="a.bin",
+            )
+        ],
+    )
+
+    result = run_collect(
+        gitlab, excludes=["team/excluded"], aliases=["alias@example.com"]
+    )
+
+    assert result["status"] == "complete"
+    assert result["gaps"] == []
+    assert len(result["commits"]) == 2
+    assert [
+        (
+            a["path_with_namespace"],
+            a["branch"],
+            a["advisory_type"],
+            a["occurrence_count"],
+        )
+        for a in result["advisories"]
+    ] == [
+        ("team/alpha", "main", "duplicate_content_merged", 1),
+        ("team/zeta", "main", "non_comparable_diff", 1),
+    ]
+    assert all("/projects/1/" not in path for path in gitlab.paths())
+    assert all(call["allow_redirects"] is False for call in gitlab.calls)
+    assert all(
+        call["headers"] == {"PRIVATE-TOKEN": "tok-test"} for call in gitlab.calls
+    )
+    allowed_prefixes = (
+        "/api/v4/user",
+        "/api/v4/events",
+        "/api/v4/projects/2",
+        "/api/v4/projects/3",
+    )
+    assert all(
+        path == "/api/v4/projects/1" or path.startswith(allowed_prefixes)
+        for path in gitlab.paths()
+    )
+    assert not any(path.startswith("/api/v4/projects/1/") for path in gitlab.paths())
+    assert not any("/repository/compare" in path for path in gitlab.paths())
+
+    install_stub(monkeypatch, result)
+    fixed_generation(monkeypatch, "2026-12-22")
+    run_cli(monkeypatch, tmp_path, "--report")
+    out = capsys.readouterr().out
+    html_report = html_reports(tmp_path)[0].read_text(encoding="utf-8")
+    first_line = "ADVISORY [duplicate_content_merged] team/alpha @ main: 1"
+    second_line = "ADVISORY [non_comparable_diff] team/zeta @ main: 1"
+    for surface in (out, html_report):
+        assert first_line in surface and second_line in surface
+        assert surface.index(first_line) < surface.index(second_line)
+        assert "dup00002" not in surface
+        assert "Suppressed duplicate row" not in surface
+    assert "dup00001" in html_report
+    assert "non00001" in html_report
+    assert "team/excluded" not in html_report
+    assert "alias@example.com" not in html_report
+    assert "excludes" not in html_report.lower()
+    assert "namespace" not in html_report.lower()
+    assert "Binary files a/a.bin" not in html_report

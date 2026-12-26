@@ -1037,3 +1037,48 @@ def test_packaged_template_advisory_section_is_distinct_and_omitted_empty(tmp_pa
         secret="packaged-advisory-token-2706",
     )
     assert 'class="advisory-section"' not in empty.read_text(encoding="utf-8")
+
+
+def test_new_dedup_advisories_are_redacted_escaped_and_structure_preserved(tmp_path):
+    token = "dedup-advisory-token-3101"
+    lines = (
+        "ADVISORY [duplicate_content_merged] team/<b>repo</b> @ feature/żółć: 2 "
+        f"{token}\n"
+        "ADVISORY [non_comparable_diff] team/alpha @ main: 1"
+    )
+    report_path = KuperOutput().generate_report(
+        [],
+        "New dedup advisories",
+        str(tmp_path / "dedup-advisory.html"),
+        report_meta={
+            "report_status": "complete",
+            "report_status_class": "ok",
+            "report_advisory_lines": lines,
+            "report_advisories": f"injected {token} <b>raw</b>",
+        },
+        secret=token,
+    )
+    source = report_path.read_text(encoding="utf-8")
+    assert token not in source
+    assert "injected" not in source
+    assert 'class="advisory-section"' in source
+    assert "<h2>Advisories</h2>" in source
+    section = source.split('<section class="advisory-section"', 1)[1]
+    assert "team/&lt;b&gt;repo&lt;/b&gt;" in section
+    assert "feature/żółć" in section
+    assert "ADVISORY [duplicate_content_merged]" in section
+    assert "ADVISORY [non_comparable_diff]" in section
+    assert section.index("duplicate_content_merged") < section.index(
+        "non_comparable_diff"
+    )
+    assert 'class="coverage-alert"' not in source
+    empty_path = KuperOutput().generate_report(
+        [],
+        "No advisories",
+        str(tmp_path / "no-advisory.html"),
+        report_meta={"report_status": "complete", "report_advisory_lines": ""},
+        secret=token,
+    )
+    empty_source = empty_path.read_text(encoding="utf-8")
+    assert 'class="advisory-section"' not in empty_source
+    assert "ADVISORY [" not in empty_source

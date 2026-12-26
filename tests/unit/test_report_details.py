@@ -158,6 +158,29 @@ def test_optional_diff_failure_retains_row_and_coverage():
 # --- 004 regression coverage: T4 collector optional detail isolation --------
 
 
+def _one_commit_gitlab():
+    gitlab = FakeGitLab()
+    gitlab.add_project(1, "team/repo")
+    only_sha = "1" * 40
+    gitlab.events.append(
+        make_push_event(
+            1,
+            "main",
+            "a" * 40,
+            "3" * 40,
+            "2026-12-22T09:30:00Z",
+            event_id=1,
+        )
+    )
+    gitlab.add_range(
+        1,
+        "a" * 40,
+        "3" * 40,
+        [make_commit(only_sha, message="Single optional commit")],
+    )
+    return gitlab, only_sha
+
+
 def _two_commit_gitlab():
     gitlab = FakeGitLab()
     gitlab.add_project(1, "team/repo")
@@ -189,27 +212,58 @@ def _terminal_detail_response():
     return FakeResponse({"message": "too many requests"}, status_code=429, headers={})
 
 
-def test_terminal_throttle_in_optional_diff_marks_remaining_unavailable_cleanly():
-    gitlab, first_sha, second_sha = _two_commit_gitlab()
-    gitlab.diffs[("1", first_sha)] = _terminal_detail_response()
+def test_terminal_throttle_in_single_commit_optional_diff_marks_detail_unavailable():
+    gitlab, only_sha = _one_commit_gitlab()
+    gitlab.diffs[("1", only_sha)] = _terminal_detail_response()
 
     result = run_collect(gitlab, fetch_diffs=True)
 
     assert result["status"] == "complete"
     assert result["gaps"] == []
-    assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
+    assert [row["sha"] for row in result["commits"]] == [only_sha]
     assert all(row["detail"] == "unavailable" for row in result["commits"])
     assert all(row["diff"] == "" for row in result["commits"])
     assert result["detail"] == "unavailable"
     diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
-    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{first_sha}/diff"]
+    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{only_sha}/diff"]
     assert not any(
         gap["reason"] == "terminal throttling stop" for gap in result["gaps"]
     )
 
 
-def test_optional_diff_terminal_throttle_leaves_existing_incomplete_result_unchanged():
+def test_multi_commit_terminal_throttle_during_dedup_fails_closed_and_omits_rows():
     gitlab, first_sha, second_sha = _two_commit_gitlab()
+    gitlab.diffs[("1", first_sha)] = _terminal_detail_response()
+
+    result = run_collect(gitlab, fetch_diffs=True)
+
+    assert result["status"] == "incomplete"
+    assert result["commits"] == []
+    assert result["detail"] == "available"
+    assert (
+        sum(
+            1
+            for gap in result["gaps"]
+            if gap["stage"] == "content deduplication"
+            and gap["reason"] == "unverified commit diff"
+        )
+        == 2
+    )
+    assert (
+        sum(
+            1
+            for gap in result["gaps"]
+            if gap["stage"] == "request limit"
+            and gap["reason"] == "terminal throttling stop"
+        )
+        == 1
+    )
+    diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
+    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{first_sha}/diff"]
+
+
+def test_optional_diff_terminal_throttle_leaves_existing_incomplete_single_commit_result_unchanged():
+    gitlab, only_sha = _one_commit_gitlab()
     invalid_branch = make_push_event(
         2,
         "main",
@@ -220,24 +274,24 @@ def test_optional_diff_terminal_throttle_leaves_existing_incomplete_result_uncha
     )
     invalid_branch["push_data"]["ref"] = "refs/heads/a..b"
     gitlab.events.append(invalid_branch)
-    gitlab.diffs[("1", first_sha)] = _terminal_detail_response()
+    gitlab.diffs[("1", only_sha)] = _terminal_detail_response()
 
     result = run_collect(gitlab, fetch_diffs=True)
 
     assert result["status"] == "incomplete"
     assert {gap["reason"] for gap in result["gaps"]} == {"invalid branch reference"}
     assert any(gap["scope"] == "project 2 event 9" for gap in result["gaps"])
-    assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
+    assert [row["sha"] for row in result["commits"]] == [only_sha]
     assert all(row["detail"] == "unavailable" for row in result["commits"])
     assert result["detail"] == "unavailable"
     diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
-    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{first_sha}/diff"]
+    assert diff_paths == [f"/api/v4/projects/1/repository/commits/{only_sha}/diff"]
     assert not any(
         gap["reason"] == "terminal throttling stop" for gap in result["gaps"]
     )
 
 
-def test_nonterminal_diff_decode_failure_permits_later_diff_and_keeps_rows():
+def test_nonterminal_diff_decode_failure_during_dedup_omits_commit_and_keeps_verified_row():
     gitlab, first_sha, second_sha = _two_commit_gitlab()
     gitlab.diffs[("1", first_sha)] = DecodeErrorResponse()
     gitlab.diffs[("1", second_sha)] = FakeResponse(
@@ -253,15 +307,18 @@ def test_nonterminal_diff_decode_failure_permits_later_diff_and_keeps_rows():
 
     result = run_collect(gitlab, fetch_diffs=True)
 
-    assert result["status"] == "complete"
-    assert result["gaps"] == []
-    rows = {row["sha"]: row for row in result["commits"]}
-    assert set(rows) == {first_sha, second_sha}
-    assert rows[first_sha]["detail"] == "unavailable"
-    assert rows[first_sha]["diff"] == ""
-    assert rows[second_sha]["detail"] == "available"
-    assert "+later-detail" in rows[second_sha]["diff"]
-    assert result["detail"] == "unavailable"
+    assert result["status"] == "incomplete"
+    assert [row["sha"] for row in result["commits"]] == [second_sha]
+    assert any(
+        gap["stage"] == "content deduplication"
+        and gap["scope"] == f"team/repo@main commit {first_sha[:8]}"
+        and gap["reason"] == "unverified commit diff"
+        for gap in result["gaps"]
+    )
+    row = result["commits"][0]
+    assert row["detail"] == "available"
+    assert "+later-detail" in row["diff"]
+    assert result["detail"] == "available"
     diff_paths = [path for path in gitlab.paths() if path.endswith("/diff")]
     assert diff_paths == [
         f"/api/v4/projects/1/repository/commits/{first_sha}/diff",
@@ -269,7 +326,7 @@ def test_nonterminal_diff_decode_failure_permits_later_diff_and_keeps_rows():
     ]
 
 
-def test_reporting_omitted_makes_no_diff_calls_for_multiple_commits():
+def test_reporting_omitted_skips_optional_details_but_still_deduplicates_multiple_commits():
     gitlab, first_sha, second_sha = _two_commit_gitlab()
 
     result = run_collect(gitlab, fetch_diffs=False)
@@ -279,7 +336,8 @@ def test_reporting_omitted_makes_no_diff_calls_for_multiple_commits():
     assert result["detail"] == "not_requested"
     assert [row["sha"] for row in result["commits"]] == [first_sha, second_sha]
     assert all(row["detail"] == "not_requested" for row in result["commits"])
-    assert not any(path.endswith("/diff") for path in gitlab.paths())
+    assert [call["sha"] for call in gitlab.diff_calls] == [first_sha, second_sha]
+    assert all(call["params"] == {"per_page": 100} for call in gitlab.diff_calls)
 
 
 def test_rendered_report_preserves_optional_detail_states_grouping_and_controls(

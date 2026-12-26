@@ -2765,3 +2765,369 @@ def test_live_e2e_rewritten_third_party_commit(sandbox_run, tmp_path):
             raise h.LiveCheckError(
                 "complete rewritten third-party report contains a coverage-gap alert"
             )
+
+
+@pytest.mark.live_e2e
+def test_live_e2e_cherry_pick_content_deduplication(sandbox_run, tmp_path):
+    run = sandbox_run
+    pid = run.auth.project_id
+    case_name = "cherry-pick-dedup"
+    repo = tmp_path / "repo-cherry-pick-dedup"
+    _init_repo(run, repo, SETUP_ALIAS, run.auth.setup_email)
+    author_date = (
+        run.started_at.date() - datetime.timedelta(days=10)
+    ).isoformat() + "T12:00:00+00:00"
+    committer_date = run.started_at.replace(microsecond=0).isoformat()
+
+    with h.SandboxCase(
+        case_name,
+        run_id=run.run_id,
+        project_id=pid,
+        backend=run.backend,
+        protected_refs=("refs/heads/main", "refs/heads/master"),
+    ) as case:
+        origin_branch = case.branch_name("cherry-origin")
+        target_branch = case.branch_name("cherry-target")
+        base_tip = _commit_files(
+            repo,
+            run,
+            SETUP_ALIAS,
+            files={"cherry/base.txt": "base\n"},
+            message=f"[{run.run_id}] cherry base",
+            author_email=run.auth.setup_email,
+            committer_email=run.auth.setup_email,
+            committer_date=committer_date,
+        )
+        h.run_git_ssh(repo, run.run_id, SETUP_ALIAS, ["checkout", "-b", origin_branch])
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            origin_branch,
+            marker=case.marker("cherry-origin"),
+        )
+        original_tip = _commit_files(
+            repo,
+            run,
+            PRIMARY_ALIAS,
+            files={"cherry/change.txt": "same content\n"},
+            message=f"[{run.run_id}] original cherry source",
+            author_email=run.auth.primary_email,
+            author_date=author_date,
+            committer_email=run.auth.primary_email,
+            committer_date=committer_date,
+        )
+        _advance_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            origin_branch,
+            prior_tip=base_tip,
+            marker=case.marker("cherry-original"),
+        )
+        origin_events = _wait_for_branch_push(
+            run, origin_branch, prior_tip=base_tip, new_tip=original_tip
+        )
+        origin_event = origin_events[0]
+
+        h.run_git_ssh(
+            repo,
+            run.run_id,
+            SETUP_ALIAS,
+            ["checkout", "-b", target_branch, base_tip],
+        )
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            target_branch,
+            marker=case.marker("cherry-target"),
+        )
+        h.run_git_ssh(repo, run.run_id, SETUP_ALIAS, ["cherry-pick", original_tip])
+        cherry_tip = _head_sha(repo, run, SETUP_ALIAS)
+        if cherry_tip == original_tip or not FULL_SHA_RE.match(cherry_tip):
+            raise h.LiveCheckError("cherry-pick did not create a distinct full SHA")
+        _advance_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            target_branch,
+            prior_tip=base_tip,
+            marker=case.marker("cherry-target-advance"),
+        )
+        target_events = _wait_for_branch_push(
+            run, target_branch, prior_tip=base_tip, new_tip=cherry_tip
+        )
+        target_event = target_events[0]
+
+        project = run.primary_api.get_project_by_id(pid)
+        project_path = (
+            project.get("path_with_namespace") if isinstance(project, dict) else None
+        )
+        if not isinstance(project_path, str) or not project_path:
+            raise h.LiveCheckError("sandbox project path is unavailable")
+        if project_path != run.auth.sandbox_path:
+            raise h.LiveCheckError("sandbox project path does not match authorization")
+        window = h.window_from_observed_timestamps(
+            [origin_event["created_at"], target_event["created_at"]],
+            now=run.started_at,
+        ).validate(now=run.started_at)
+        run_dir = tmp_path / "cherry-pick-dedup-run"
+        guarded = _invoke_kuper(
+            token=run.auth.primary_token,
+            window=window,
+            run_dir=run_dir,
+            aliases=(),
+            report=True,
+        )
+        tokens = [run.auth.primary_token, run.auth.setup_token]
+        summary = _checked_summary(guarded, tokens)
+        h.assert_verified_complete(summary)
+        if guarded.returncode != 0:
+            raise h.LiveCheckError("cherry-pick dedup report must exit 0")
+        if not any(record.endpoint_kind == "events" for record in guarded.requests):
+            raise h.LiveCheckError("Activity was never requested by the collector")
+        expected_branch = min(origin_branch, target_branch)
+        expected_sha = original_tip if expected_branch == origin_branch else cherry_tip
+        if (
+            len(summary.rows) != 1
+            or len(_rows_for_sha(summary.rows, expected_sha)) != 1
+        ):
+            raise h.LiveCheckError(
+                "cherry-pick duplicate content must collapse to one representative row"
+            )
+        expected_minute = h.event_utc_timestamp(origin_event).strftime("%Y-%m-%d %H:%M")
+        row = summary.rows[0]
+        if row.date != expected_minute:
+            raise h.LiveCheckError(
+                "merged cherry-pick row must use the earliest qualifying push minute"
+            )
+        advisory_line = (
+            f"ADVISORY [duplicate_content_merged] {project_path} @ "
+            f"{expected_branch}: 1"
+        )
+        report_html = _check_report_artifact(guarded, summary, run_dir, window, tokens)
+        if advisory_line not in guarded.stdout or advisory_line not in report_html:
+            raise h.LiveCheckError(
+                "terminal and HTML reports must show the cherry-pick duplicate advisory"
+            )
+        diff_reads = [
+            record.commit
+            for record in guarded.requests
+            if record.endpoint_kind == "commit_diff"
+        ]
+        if sorted(diff_reads) != sorted([original_tip, cherry_tip]):
+            raise h.LiveCheckError(
+                "each unique cherry-pick commit must have exactly one diff read"
+            )
+
+
+@pytest.mark.live_e2e
+def test_live_e2e_rebase_content_deduplication_shifted_hunks(sandbox_run, tmp_path):
+    run = sandbox_run
+    pid = run.auth.project_id
+    case_name = "rebase-dedup"
+    repo = tmp_path / "repo-rebase-dedup"
+    _init_repo(run, repo, SETUP_ALIAS, run.auth.setup_email)
+    author_date = (
+        run.started_at.date() - datetime.timedelta(days=10)
+    ).isoformat() + "T12:00:00+00:00"
+    committer_date = run.started_at.replace(microsecond=0).isoformat()
+    base_lines = "\n".join(f"line {index}" for index in range(1, 11)) + "\n"
+    changed_lines = (
+        "\n".join(
+            "changed line" if index == 8 else f"line {index}" for index in range(1, 11)
+        )
+        + "\n"
+    )
+
+    with h.SandboxCase(
+        case_name,
+        run_id=run.run_id,
+        project_id=pid,
+        backend=run.backend,
+        protected_refs=("refs/heads/main", "refs/heads/master"),
+    ) as case:
+        origin_branch = case.branch_name("rebase-origin")
+        target_base_branch = case.branch_name("rebase-base")
+        rebased_branch = case.branch_name("rebase-result")
+        base_tip = _commit_files(
+            repo,
+            run,
+            SETUP_ALIAS,
+            files={"rebase/change.txt": base_lines},
+            message=f"[{run.run_id}] rebase base",
+            author_email=run.auth.setup_email,
+            committer_email=run.auth.setup_email,
+            committer_date=committer_date,
+        )
+        h.run_git_ssh(repo, run.run_id, SETUP_ALIAS, ["checkout", "-b", origin_branch])
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            origin_branch,
+            marker=case.marker("rebase-origin"),
+        )
+        original_tip = _commit_files(
+            repo,
+            run,
+            PRIMARY_ALIAS,
+            files={"rebase/change.txt": changed_lines},
+            message=f"[{run.run_id}] authored rebase source",
+            author_email=run.auth.primary_email,
+            author_date=author_date,
+            committer_email=run.auth.primary_email,
+            committer_date=committer_date,
+        )
+        _advance_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            origin_branch,
+            prior_tip=base_tip,
+            marker=case.marker("rebase-original"),
+        )
+        origin_events = _wait_for_branch_push(
+            run, origin_branch, prior_tip=base_tip, new_tip=original_tip
+        )
+        origin_event = origin_events[0]
+
+        h.run_git_ssh(
+            repo,
+            run.run_id,
+            SETUP_ALIAS,
+            ["checkout", "-b", target_base_branch, base_tip],
+        )
+        shifted_base_lines = "header one\nheader two\n" + base_lines
+        base2_tip = _commit_files(
+            repo,
+            run,
+            SETUP_ALIAS,
+            files={"rebase/change.txt": shifted_base_lines},
+            message=f"[{run.run_id}] shifted rebase base",
+            author_email=run.auth.setup_email,
+            committer_email=run.auth.setup_email,
+            committer_date=committer_date,
+        )
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            target_base_branch,
+            marker=case.marker("rebase-base"),
+        )
+        if base2_tip != _branch_head(
+            run.primary_api.get_branch(pid, target_base_branch)
+        ):
+            raise h.LiveCheckError("shifted rebase base branch head is unexpected")
+
+        h.run_git_ssh(
+            repo,
+            run.run_id,
+            SETUP_ALIAS,
+            ["checkout", "-b", rebased_branch, base2_tip],
+        )
+        _create_owned_branch(
+            run,
+            case,
+            repo,
+            SETUP_ALIAS,
+            rebased_branch,
+            marker=case.marker("rebase-result-base"),
+        )
+        h.run_git_ssh(
+            repo,
+            run.run_id,
+            SETUP_ALIAS,
+            ["rebase", "--onto", base2_tip, base_tip, original_tip],
+        )
+        rebased_tip = _head_sha(repo, run, SETUP_ALIAS)
+        if rebased_tip == original_tip or not FULL_SHA_RE.match(rebased_tip):
+            raise h.LiveCheckError("rebase did not create a distinct full SHA")
+        h.run_git_ssh(
+            repo,
+            run.run_id,
+            SETUP_ALIAS,
+            ["checkout", "-B", rebased_branch, rebased_tip],
+        )
+        _advance_owned_branch(
+            run,
+            case,
+            repo,
+            PRIMARY_ALIAS,
+            rebased_branch,
+            prior_tip=base2_tip,
+            marker=case.marker("rebase-advance"),
+        )
+        rebased_events = _wait_for_branch_push(
+            run, rebased_branch, prior_tip=base2_tip, new_tip=rebased_tip
+        )
+        rebased_event = rebased_events[0]
+
+        project = run.primary_api.get_project_by_id(pid)
+        project_path = (
+            project.get("path_with_namespace") if isinstance(project, dict) else None
+        )
+        if not isinstance(project_path, str) or not project_path:
+            raise h.LiveCheckError("sandbox project path is unavailable")
+        if project_path != run.auth.sandbox_path:
+            raise h.LiveCheckError("sandbox project path does not match authorization")
+        window = h.window_from_observed_timestamps(
+            [origin_event["created_at"], rebased_event["created_at"]],
+            now=run.started_at,
+        ).validate(now=run.started_at)
+        run_dir = tmp_path / "rebase-dedup-run"
+        guarded = _invoke_kuper(
+            token=run.auth.primary_token,
+            window=window,
+            run_dir=run_dir,
+            aliases=(),
+            report=True,
+        )
+        tokens = [run.auth.primary_token, run.auth.setup_token]
+        summary = _checked_summary(guarded, tokens)
+        h.assert_verified_complete(summary)
+        if guarded.returncode != 0:
+            raise h.LiveCheckError("rebase dedup report must exit 0")
+        if not any(record.endpoint_kind == "events" for record in guarded.requests):
+            raise h.LiveCheckError("Activity was never requested by the collector")
+        expected_branch = min(origin_branch, rebased_branch)
+        expected_sha = original_tip if expected_branch == origin_branch else rebased_tip
+        if (
+            len(summary.rows) != 1
+            or len(_rows_for_sha(summary.rows, expected_sha)) != 1
+        ):
+            raise h.LiveCheckError(
+                "shifted-context rebase content must collapse to one representative row"
+            )
+        expected_minute = h.event_utc_timestamp(origin_event).strftime("%Y-%m-%d %H:%M")
+        if summary.rows[0].date != expected_minute:
+            raise h.LiveCheckError(
+                "merged rebase row must use the earliest qualifying push minute"
+            )
+        advisory_line = (
+            f"ADVISORY [duplicate_content_merged] {project_path} @ "
+            f"{expected_branch}: 1"
+        )
+        report_html = _check_report_artifact(guarded, summary, run_dir, window, tokens)
+        if advisory_line not in guarded.stdout or advisory_line not in report_html:
+            raise h.LiveCheckError(
+                "terminal and HTML reports must show the rebase duplicate advisory"
+            )
+        diff_reads = [
+            record.commit
+            for record in guarded.requests
+            if record.endpoint_kind == "commit_diff"
+        ]
+        if sorted(diff_reads) != sorted([original_tip, rebased_tip]):
+            raise h.LiveCheckError(
+                "each unique rebase commit must have exactly one diff read"
+            )
